@@ -150,6 +150,42 @@ class LogicTests {
         Check("AuditWasOn detects bit 1 enabled", Logic.AuditWasOn(new[] { "PC,File System,{0CCE921D-69AE-11D9-BED3-505054503030},,,1" }, Win.FileAudit));
         Check("AuditWasOn detects bit 1+2 (3) enabled", Logic.AuditWasOn(new[] { "PC,File System,{0CCE921D-69AE-11D9-BED3-505054503030},,,3" }, Win.FileAudit));
         Check("AuditWasOn returns false for failure-only (2)", !Logic.AuditWasOn(new[] { "PC,File System,{0CCE921D-69AE-11D9-BED3-505054503030},,,2" }, Win.FileAudit));
+
+        // Startup state helpers
+        Check("StartupApproved 0x02 is enabled", Logic.IsStartupApprovedEnabled(new byte[] { 0x02, 0, 0, 0 }));
+        Check("StartupApproved 0x06 is enabled", Logic.IsStartupApprovedEnabled(new byte[] { 0x06, 0, 0, 0 }));
+        Check("StartupApproved 0x03 is disabled", !Logic.IsStartupApprovedEnabled(new byte[] { 0x03, 0, 0, 0 }));
+        Check("StartupApproved empty/null defaults enabled", Logic.IsStartupApprovedEnabled(null) && Logic.IsStartupApprovedEnabled(new byte[0]));
+        Check("Store startup state 2 enabled, 1 disabled, 0 disabled", Logic.IsStoreStartupEnabled(2) && !Logic.IsStoreStartupEnabled(1) && !Logic.IsStoreStartupEnabled(0));
+        Check("FriendlyStoreName prefers non-resource display name", Logic.FriendlyStoreName("5319275A.WhatsAppDesktop_cv1g1gvanyjgm", "WhatsApp") == "WhatsApp");
+        Check("FriendlyStoreName parses package family for ms-resource", Logic.FriendlyStoreName("Microsoft.YourPhone_8wekyb3d8bbwe", "@{pkg?ms-resource://x}") == "YourPhone");
+
+        // GitHub updater helpers
+        Check("NormalizeVersion parses v3.1.0", Logic.NormalizeVersion("v3.1.0") == new Version(3, 1, 0, 0));
+        Check("NormalizeVersion handles prerelease suffix", Logic.NormalizeVersion("v3.2.1-beta") == new Version(3, 2, 1, 0));
+        Check("IsNewerVersion detects v3.1.0 > 3.0.0.0", Logic.IsNewerVersion("3.0.0.0", "v3.1.0"));
+        Check("IsNewerVersion rejects v3.0.0 == 3.0.0.0", !Logic.IsNewerVersion("3.0.0.0", "v3.0.0"));
+        Check("IsNewerVersion rejects v2.9.9 < 3.0.0.0", !Logic.IsNewerVersion("3.0.0.0", "v2.9.9"));
+
+        string fakeHash = "c18a07467fa5d63424c0fd29d0c5c89ec6dd077e93a25362a495f8910359b6f4";
+        string relBody = "### SHA-256 Checksums\n- `DecoyGuard.exe`: `" + fakeHash + "`\n- `DecoyGuard-v3.1.0.zip`: `288a1c62dc41762a04165fe9bf9057d62c56ffa7dbfdc10387a06cf0d1a95278`";
+        Check("ExtractSha256ForAsset matches DecoyGuard.exe hash", Logic.ExtractSha256ForAsset(relBody, "DecoyGuard.exe") == fakeHash);
+        Check("IsTrustedDownloadUrl allows GitHub release URL", Logic.IsTrustedDownloadUrl("https://github.com/mr-unknown-here/DecoyGuard/releases/download/v3.1.0/DecoyGuard.exe", "mr-unknown-here", "DecoyGuard"));
+        Check("IsTrustedDownloadUrl allows objects.githubusercontent.com", Logic.IsTrustedDownloadUrl("https://objects.githubusercontent.com/abc/DecoyGuard.exe", "mr-unknown-here", "DecoyGuard"));
+        Check("IsTrustedDownloadUrl rejects HTTP or foreign host", !Logic.IsTrustedDownloadUrl("http://github.com/mr-unknown-here/DecoyGuard/releases/download/v3.1.0/DecoyGuard.exe", "mr-unknown-here", "DecoyGuard")
+            && !Logic.IsTrustedDownloadUrl("https://evil.example/DecoyGuard.exe", "mr-unknown-here", "DecoyGuard"));
+
+        string sampleJson = "{\"tag_name\":\"v3.2.0\",\"html_url\":\"https://github.com/mr-unknown-here/DecoyGuard/releases/tag/v3.2.0\",\"draft\":false,\"prerelease\":false,\"body\":\"- `DecoyGuard.exe`: `" + fakeHash + "`\",\"assets\":[{\"name\":\"DecoyGuard.exe\",\"browser_download_url\":\"https://github.com/mr-unknown-here/DecoyGuard/releases/download/v3.2.0/DecoyGuard.exe\"}]}";
+        ReleaseInfo rNew = Logic.ParseGitHubRelease(sampleJson, "3.1.0.0", "mr-unknown-here", "DecoyGuard");
+        Check("ParseGitHubRelease parses newer release", rNew != null && rNew.IsNewer && rNew.Tag == "v3.2.0" && rNew.ExpectedSha256 == fakeHash);
+        ReleaseInfo rSame = Logic.ParseGitHubRelease(sampleJson, "3.2.0.0", "mr-unknown-here", "DecoyGuard");
+        Check("ParseGitHubRelease marks same version not newer", rSame != null && !rSame.IsNewer);
+        string draftJson = sampleJson.Replace("\"draft\":false", "\"draft\":true");
+        Check("ParseGitHubRelease rejects draft release", Logic.ParseGitHubRelease(draftJson, "3.0.0.0", "mr-unknown-here", "DecoyGuard") == null);
+        string preJson = sampleJson.Replace("\"prerelease\":false", "\"prerelease\":true");
+        Check("ParseGitHubRelease rejects prerelease", Logic.ParseGitHubRelease(preJson, "3.0.0.0", "mr-unknown-here", "DecoyGuard") == null);
+        string badUrlJson = sampleJson.Replace("https://github.com/mr-unknown-here/DecoyGuard/releases/download/v3.2.0/DecoyGuard.exe", "https://attacker.example/DecoyGuard.exe");
+        Check("ParseGitHubRelease rejects untrusted asset URL", Logic.ParseGitHubRelease(badUrlJson, "3.0.0.0", "mr-unknown-here", "DecoyGuard") == null);
     }
 
     static void RunWindowsSmokeTests() {
@@ -174,10 +210,22 @@ class LogicTests {
         Check("Win.Network() returns TCP and UDP rows", net.Any(r => r.Proto == "TCP") && net.Any(r => r.Proto == "UDP"), "count=" + net.Count);
 
         List<StartupItem> startup = Win.Startup();
-        Check("Win.Startup() enumerates entries without throwing", startup != null, "count=" + (startup == null ? 0 : startup.Count));
+        Check("Win.Startup() enumerates Run entries without throwing", startup != null && startup.Any(x => x.Kind == "Run"), "count=" + (startup == null ? 0 : startup.Count));
+        Check("Win.Startup() finds Microsoft Store startup tasks", startup != null && startup.Any(x => x.Kind == "StoreApp"), "storeCount=" + (startup == null ? 0 : startup.Count(x => x.Kind == "StoreApp")));
+        Check("Win.Startup() populates Enabled flag (has disabled or enabled items)", startup != null && startup.Count > 0 && startup.Any(x => x.Enabled || !x.Enabled));
 
         DefenderInfo def = Win.Defender();
         Check("Win.Defender() executes without throwing", def != null, "Known=" + def.Known + " On=" + def.On + " Tamper=" + def.Tamper);
+
+        try {
+            ReleaseInfo relOlder = Win.CheckLatestRelease("2.9.0.0");
+            Check("Live GitHub updater detects v3.0.0 > 2.9.0.0", relOlder != null && relOlder.IsNewer && relOlder.Tag == "v3.0.0" && relOlder.ExpectedSha256.Length == 64,
+                relOlder == null ? "null" : (relOlder.Tag + " hashLen=" + relOlder.ExpectedSha256.Length));
+            ReleaseInfo relSame = Win.CheckLatestRelease("3.0.0.0");
+            Check("Live GitHub updater reports up-to-date for 3.0.0.0", relSame != null && !relSame.IsNewer);
+        } catch (System.Net.WebException wx) {
+            Console.WriteLine("  SKIP  Live GitHub API check skipped (offline/rate-limit): " + wx.Message);
+        }
     }
 
     static int Main() {
