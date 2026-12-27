@@ -186,6 +186,37 @@ class LogicTests {
         Check("ParseGitHubRelease rejects prerelease", Logic.ParseGitHubRelease(preJson, "3.0.0.0", "mr-unknown-here", "DecoyGuard") == null);
         string badUrlJson = sampleJson.Replace("https://github.com/mr-unknown-here/DecoyGuard/releases/download/v3.2.0/DecoyGuard.exe", "https://attacker.example/DecoyGuard.exe");
         Check("ParseGitHubRelease rejects untrusted asset URL", Logic.ParseGitHubRelease(badUrlJson, "3.0.0.0", "mr-unknown-here", "DecoyGuard") == null);
+
+        // Defender exclusion rules
+        Check("Broad exclusion flags C:\\", Logic.IsBroadExclusion("Path", @"C:\"));
+        Check("Broad exclusion flags .exe", Logic.IsBroadExclusion("Extension", ".exe"));
+        Check("Broad exclusion flags powershell.exe", Logic.IsBroadExclusion("Process", "powershell.exe"));
+        Check("Scoped project folder exclusion not broad", !Logic.IsBroadExclusion("Path", @"C:\Dev\myproj"));
+
+        // hosts file parser
+        string hostsTxt = "# comment\r\n127.0.0.1 localhost\r\n::1 ip6-localhost\r\n0.0.0.0 windowsupdate.microsoft.com\r\n198.51.100.5 example.org\r\n0.0.0.0 ads.track.invalid\r\n";
+        List<HostEntry> hosts = Logic.ParseHostsFile(hostsTxt);
+        Check("ParseHostsFile skips comments and localhost", hosts.Count == 3, "count=" + hosts.Count);
+        Check("ParseHostsFile flags sensitive domain override", hosts.Any(h => h.Host == "windowsupdate.microsoft.com" && h.Suspicious));
+        Check("ParseHostsFile flags external IP redirect", hosts.Any(h => h.Host == "example.org" && h.Suspicious));
+        Check("ParseHostsFile allows normal 0.0.0.0 adblock entry", hosts.Any(h => h.Host == "ads.track.invalid" && !h.Suspicious));
+
+        // Browser extension manifest parser
+        string extSideJson = "{\"name\":\"Sketchy\",\"version\":\"1.0\",\"permissions\":[\"tabs\",\"cookies\"]}";
+        BrowserExtension extSide = Logic.ParseExtensionManifest(extSideJson, "Chrome", "Default", "abc", @"C:\ext", "", false);
+        Check("ParseExtensionManifest flags sideloaded + cookies as High", extSide != null && extSide.Sideloaded && extSide.Risk == "High", extSide == null ? "null" : extSide.Risk);
+
+        string extBroadJson = "{\"name\":\"Sniffer\",\"version\":\"2.0\",\"update_url\":\"https://clients2.google.com/service/update2/crx\",\"permissions\":[\"cookies\"],\"host_permissions\":[\"<all_urls>\"]}";
+        BrowserExtension extBroad = Logic.ParseExtensionManifest(extBroadJson, "Chrome", "Default", "def", @"C:\ext2", "", true);
+        Check("ParseExtensionManifest flags <all_urls> + cookies as High", extBroad != null && !extBroad.Sideloaded && extBroad.Risk == "High", extBroad == null ? "null" : extBroad.Risk);
+
+        string extMedJson = "{\"name\":\"ClipTool\",\"version\":\"1.1\",\"update_url\":\"https://clients2.google.com/service/update2/crx\",\"permissions\":[\"clipboardRead\"]}";
+        BrowserExtension extMed = Logic.ParseExtensionManifest(extMedJson, "Chrome", "Default", "ghi", @"C:\ext3", "", true);
+        Check("ParseExtensionManifest flags clipboardRead as Medium", extMed != null && extMed.Risk == "Medium", extMed == null ? "null" : extMed.Risk);
+
+        string extLowJson = "{\"name\":\"SimpleTheme\",\"version\":\"1.0\",\"update_url\":\"https://edge.microsoft.com/extensionwebstorebase/v1/crx\",\"permissions\":[\"storage\"]}";
+        BrowserExtension extLow = Logic.ParseExtensionManifest(extLowJson, "Edge", "Default", "jkl", @"C:\ext4", "", true);
+        Check("ParseExtensionManifest marks basic Store ext as Low", extLow != null && extLow.Risk == "Low", extLow == null ? "null" : extLow.Risk);
     }
 
     static void RunWindowsSmokeTests() {
@@ -219,13 +250,35 @@ class LogicTests {
 
         try {
             ReleaseInfo relOlder = Win.CheckLatestRelease("2.9.0.0");
-            Check("Live GitHub updater detects v3.0.0 > 2.9.0.0", relOlder != null && relOlder.IsNewer && relOlder.Tag == "v3.0.0" && relOlder.ExpectedSha256.Length == 64,
+            Check("Live GitHub updater detects newer latest release > 2.9.0.0", relOlder != null && relOlder.IsNewer && relOlder.ExpectedSha256.Length == 64,
                 relOlder == null ? "null" : (relOlder.Tag + " hashLen=" + relOlder.ExpectedSha256.Length));
-            ReleaseInfo relSame = Win.CheckLatestRelease("3.0.0.0");
-            Check("Live GitHub updater reports up-to-date for 3.0.0.0", relSame != null && !relSame.IsNewer);
+            ReleaseInfo relFuture = Win.CheckLatestRelease("99.0.0.0");
+            Check("Live GitHub updater reports up-to-date for 99.0.0.0", relFuture != null && !relFuture.IsNewer);
         } catch (System.Net.WebException wx) {
             Console.WriteLine("  SKIP  Live GitHub API check skipped (offline/rate-limit): " + wx.Message);
         }
+
+        // v3.2 zero-lag & Security Audit smoke tests
+        var dnsMap = Win.GetLocalDnsMap();
+        Check("Win.GetLocalDnsMap() executes without throwing", dnsMap != null, "entries=" + (dnsMap == null ? 0 : dnsMap.Count));
+
+        var excl = Win.GetDefenderExclusions();
+        Check("Win.GetDefenderExclusions() executes without throwing", excl != null, "count=" + (excl == null ? 0 : excl.Count));
+
+        var hostEntries = Win.ReadHostsEntries();
+        Check("Win.ReadHostsEntries() executes without throwing", hostEntries != null, "count=" + (hostEntries == null ? 0 : hostEntries.Count));
+
+        var exts = Win.ScanBrowserExtensions();
+        Check("Win.ScanBrowserExtensions() executes without throwing", exts != null, "count=" + (exts == null ? 0 : exts.Count));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var quickStart = Win.StartupQuick();
+        sw.Stop();
+        Check("Win.StartupQuick() executes fast without throwing", quickStart != null && sw.ElapsedMilliseconds < 2000, "count=" + (quickStart == null ? 0 : quickStart.Count) + " ms=" + sw.ElapsedMilliseconds);
+
+        var pidCache = new Dictionary<int, Tuple<string, string>>();
+        var fastNet = Win.NetworkFast(pidCache);
+        Check("Win.NetworkFast() returns TCP and UDP rows", fastNet.Any(r => r.Proto == "TCP") && fastNet.Any(r => r.Proto == "UDP"), "count=" + fastNet.Count);
     }
 
     static int Main() {
