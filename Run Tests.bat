@@ -9,7 +9,7 @@ if not exist "%CSC%" (
 )
 set "OUT=%TEMP%\DecoyGuardTests_%RANDOM%.exe"
 echo Compiling DecoyGuard tests...
-"%CSC%" /nologo /warn:4 /target:exe /platform:anycpu /out:"%OUT%" /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Xml.dll source\Logic.cs source\Win.cs tests\LogicTests.cs
+"%CSC%" /nologo /warn:4 /target:exe /platform:anycpu /out:"%OUT%" /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Xml.dll /r:System.Runtime.Serialization.dll source\Logic.cs source\Win.cs tests\LogicTests.cs
 if errorlevel 1 (
   echo Test compilation failed.
   exit /b 1

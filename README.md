@@ -1,8 +1,8 @@
-# DecoyGuard (v3.0)
+# DecoyGuard (v3.1)
 
-DecoyGuard is a lightweight, 100% local Windows security utility that combines **decoy (honeypot) file monitoring**, **browser credential-store monitoring**, **Defender integration**, **network/port visibility**, **persistence auditing**, and a **one-click network kill-switch**.
+DecoyGuard is a lightweight, 100% local Windows security utility that combines **decoy (honeypot) file monitoring**, **browser credential-store monitoring**, **Defender integration**, **network/port visibility**, **full startup app management**, and a **one-click network kill-switch**.
 
-It opens **no listening ports** and sends **no telemetry** to any server.
+It opens **no listening ports** and sends **no telemetry**. The **only** outbound network request DecoyGuard makes is an optional HTTPS check to `api.github.com` / `github.com` when the **Check for updates on GitHub** switch is enabled (or when you click **Check updates** or **VirusTotal**).
 
 ## Honest Threat Model
 
@@ -12,7 +12,7 @@ It is important to be clear about what a user-mode security tool can and cannot 
 - **No external dependencies, not a replacement for AV:** Keep Microsoft Defender (or another reputable AV/EDR) enabled. DecoyGuard complements AV by watching high-value local targets and giving you direct visibility into persistence, sockets, signatures, and Defender scans.
 - **Code signing:** Locally compiled builds are unsigned. Windows SmartScreen or third-party AV tools may warn on unsigned executables that monitor the Security Event Log or modify firewall rules. For public distribution, sign binaries with a trusted code-signing certificate (e.g., Microsoft Azure Trusted Signing).
 
-## Key Features (v3.0)
+## Key Features (v3.1)
 
 - **Hardened decoy & browser monitoring**
   - Plants 4 hidden decoy files across **Documents, Desktop, Downloads, and Pictures** (via `SHGetKnownFolderPath`).
@@ -33,7 +33,8 @@ It is important to be clear about what a user-mode security tool can and cannot 
 - **Authentic dark UI & management**
   - **Decoys & Rules** tab: manage decoy files (add/remove/repair), view watched browser stores, manage trusted apps, and unblock firewall-blocked executables.
   - **Network** tab: TCP outbound (`Connected` & `Connecting`) and TCP/UDP listening ports, search filter, sortable columns, details inspector, SHA-256 copy, VirusTotal hash lookup.
-  - **Startup apps** tab: Registry `Run`/`RunOnce` (64 & 32-bit), Startup folders (resolves `.lnk` targets), Winlogon `Userinit`/`Shell`, and enabled non-system Scheduled Tasks, with LOLBin/script heuristics.
+  - **Startup apps** tab: Discovers **Registry `Run`/`RunOnce`** (64-bit, 32-bit, and signed-in `HKU\<SID>`), **Startup folders** (with `.lnk` target resolution), **Microsoft Store / MSIX startup tasks** (`AppModel\SystemAppData`), **Winlogon `Userinit`/`Shell`**, and **both enabled & disabled Scheduled Tasks**. Reads Task Manager's **`StartupApproved`** state, shows live **Running** status, and lets you **Enable/Disable at startup**, **Stop running**, and **Start now** directly in-app.
+  - **In-app GitHub Auto-Updater**: Checks `github.com/mr-unknown-here/DecoyGuard/releases/latest` over TLS 1.2 every 6 hours (or manually from the sidebar), restricts download URLs to `github.com` / `*.githubusercontent.com`, verifies the release's **SHA-256 checksum** and binary version, safely swaps the running executable, and restarts cleanly.
   - **Scan** tab: Defender `MpCmdRun.exe` quick/full/folder/update/offline scans with live output, cancellation, and accurate exit code reporting (`0` clean, `2` threat found).
   - **Activity** tab: searchable/filterable log with forensic details (PID, parent process, command line, user, access mask, signature, SHA-256) and built-in dark log viewer.
   - Dynamic color-coded tray shield icon and Per-Monitor v2 DPI awareness.
