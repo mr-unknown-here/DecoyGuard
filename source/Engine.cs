@@ -69,6 +69,7 @@ public class Engine {
     List<string> knownPorts = new List<string>();
     List<string> knownStartup = new List<string>();
     List<string> knownExclusions = new List<string>();
+    List<string> knownExtensions = new List<string>();
     List<string> cutAdapters = new List<string>();
     string inboundBefore = "";
 
@@ -110,6 +111,23 @@ public class Engine {
                     Domain = c.Domain, RemotePort = c.RemotePort, Pid = c.Pid
                 }).ToList();
         }
+    }
+    public List<string> GetKnownExtensions() { lock (gate) { return new List<string>(knownExtensions); } }
+    public bool IsKnownExtension(string key) {
+        if (string.IsNullOrEmpty(key)) return false;
+        lock (gate) { return knownExtensions.Contains(key, StringComparer.OrdinalIgnoreCase); }
+    }
+    public void MarkExtensionKnown(string key, string displayName, bool known) {
+        if (string.IsNullOrEmpty(key)) return;
+        lock (gate) {
+            if (known) {
+                if (!knownExtensions.Contains(key, StringComparer.OrdinalIgnoreCase)) knownExtensions.Add(key);
+            } else {
+                knownExtensions.RemoveAll(x => string.Equals(x, key, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        Save();
+        Log("Info", "", (known ? "Marked extension as known: " : "Unmarked known extension: ") + (string.IsNullOrEmpty(displayName) ? key : displayName));
     }
     public void ClearRecentConnections() { lock (gate) { connHistory.Clear(); } }
     public string GetCachedDnsDomain(string ip) {
@@ -166,6 +184,7 @@ public class Engine {
             knownPorts = schema < CurrentSchema ? new List<string>() : list("ports");
             knownStartup = list("startup");
             knownExclusions = list("exclusions");
+            knownExtensions = list("knownExtensions");
             cutAdapters = list("cut");
 
             GuardOn = s("guard") == "1";
@@ -197,6 +216,7 @@ public class Engine {
                 "ports=" + l(knownPorts),
                 "startup=" + l(knownStartup),
                 "exclusions=" + l(knownExclusions),
+                "knownExtensions=" + l(knownExtensions),
                 "cut=" + l(cutAdapters)
             }, Encoding.UTF8);
 

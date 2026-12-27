@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.2.0.0")]
-[assembly: AssemblyFileVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.2.1.0")]
+[assembly: AssemblyFileVersion("3.2.1.0")]
 
 namespace DecoyGuard {
 static class T {
@@ -508,7 +508,7 @@ class Main : Form {
 
     // Security Audit (on-demand — zero background cost)
     string auditTab = "ext";
-    Btn segExt, segExcl, segHosts, bAuditAction, bAuditOpen, bAuditRefresh;
+    Btn segExt, segExcl, segHosts, bAuditAction, bAuditTrust, bAuditOpen, bAuditRefresh;
     Label auditNote;
     Grid gAudit;
     ToolStripMenuItem trayCutItem;
@@ -1490,18 +1490,46 @@ class Main : Form {
 
         gAudit = new Grid("Risk / Type", 14, "Browser / IP", 16, "Item / Host", 28, "Details / Note", 42);
         gAudit.DoubleClick += (s, e) => AuditInspect();
+        gAudit.SelectionChanged += (s, e) => UpdateAuditButtons();
 
         bAuditAction = new Btn("Details", AuditInspect);
+        bAuditTrust = new Btn("Mark as known", AuditToggleKnown, T.Good);
         bAuditOpen = new Btn("Open folder", AuditOpen);
         bAuditRefresh = new Btn("Rescan", LoadAudit);
 
-        var act = Bar(bAuditAction, bAuditOpen, bAuditRefresh);
+        var act = Bar(bAuditAction, bAuditTrust, bAuditOpen, bAuditRefresh);
         act.Dock = DockStyle.Bottom;
         act.Padding = new Padding(0, T.P(10), 0, 0);
         act.Height = T.P(54);
 
         Stack(p, Bar(segExt, segExcl, segHosts), auditNote, act, gAudit);
+        UpdateAuditButtons();
         return p;
+    }
+
+    void UpdateAuditButtons() {
+        bool isExtTab = (auditTab == "ext");
+        bAuditTrust.Visible = isExtTab;
+        if (!isExtTab) return;
+        var ext = gAudit.Picked as BrowserExtension;
+        if (ext == null) {
+            bAuditTrust.Enabled = false;
+            bAuditTrust.Text = "Mark as known";
+        } else {
+            bool known = en.IsKnownExtension(ext.Key);
+            bAuditTrust.Enabled = true;
+            bAuditTrust.Text = known ? "Unmark known" : "Mark as known";
+            bAuditTrust.BackColor = known ? T.Raised : T.Good;
+            bAuditTrust.ForeColor = known ? T.Text : T.Side;
+        }
+        bAuditTrust.Width = TextRenderer.MeasureText(bAuditTrust.Text, bAuditTrust.Font).Width + T.P(26);
+    }
+
+    void AuditToggleKnown() {
+        var ext = gAudit.Picked as BrowserExtension;
+        if (ext == null) { Say("Select an extension first.", T.Warn); return; }
+        bool next = !en.IsKnownExtension(ext.Key);
+        Work(next ? "Saving..." : "Removing...", () => en.MarkExtensionKnown(ext.Key, ext.Name, next), LoadAudit);
     }
 
     void AuditInspect() {
@@ -1556,15 +1584,30 @@ class Main : Form {
         if (auditTab == "ext") {
             var list = new List<BrowserExtension>();
             Work("Scanning browser extensions...", () => { list = Win.ScanBrowserExtensions(); }, () => {
-                int hi = list.Count(x => x.Risk == "High");
-                auditNote.Text = list.Count + " extension(s) found across Chromium browsers (" + hi + " high-risk). Review sideloaded or broad-access items.";
-                auditNote.ForeColor = hi > 0 ? T.Bad : T.Muted;
-                gAudit.Fill(list,
-                    x => new[] { x.Risk, x.Browser + " (" + x.Profile + ")", x.Name + (x.Version != "" ? " v" + x.Version : ""), x.Reasons },
-                    x => x.Browser + "|" + x.Profile + "|" + x.Id,
-                    x => x.Risk == "High" ? T.Bad : x.Risk == "Medium" ? T.Warn : T.Text);
+                var knownSet = new HashSet<string>(en.GetKnownExtensions(), StringComparer.OrdinalIgnoreCase);
+                int hi = list.Count(x => x.Risk == "High" && !knownSet.Contains(x.Key));
+                auditNote.Text = list.Count + " extension(s) found (" + hi + " high-permission). High permission means wide access, not proof of malware — mark trusted ones as Known.";
+                auditNote.ForeColor = hi > 0 ? T.Warn : T.Muted;
+                var ordered = list
+                    .OrderBy(x => knownSet.Contains(x.Key) ? 4
+                        : x.Risk == "High" ? 0
+                        : x.Risk == "Medium" ? 1
+                        : x.Risk == "Low" ? 2
+                        : 3)
+                    .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                gAudit.Fill(ordered,
+                    x => new[] { knownSet.Contains(x.Key) ? "Known" : x.Risk, x.Browser + " (" + x.Profile + ")", x.Name + (x.Version != "" ? " v" + x.Version : ""), x.Reasons },
+                    x => x.Key,
+                    x => knownSet.Contains(x.Key) ? T.Good
+                        : x.Risk == "High" ? T.Bad
+                        : x.Risk == "Medium" ? T.Warn
+                        : x.Risk == "Built-in" ? T.Muted
+                        : T.Text);
+                UpdateAuditButtons();
             });
         } else if (auditTab == "excl") {
+            UpdateAuditButtons();
             var list = new List<ExclusionItem>();
             Work("Reading Defender exclusions...", () => { list = Win.GetDefenderExclusions(); }, () => {
                 int broad = list.Count(x => x.Broad);
@@ -1578,6 +1621,7 @@ class Main : Form {
                     x => x.Broad ? T.Bad : T.Text);
             });
         } else {
+            UpdateAuditButtons();
             var list = new List<HostEntry>();
             Work("Reading Windows hosts file...", () => { list = Win.ReadHostsEntries(); }, () => {
                 int bad = list.Count(x => x.Suspicious);

@@ -96,6 +96,7 @@ class GhReleaseDto {
 class ExtManifestDto {
     [DataMember(Name = "name")] public string Name;
     [DataMember(Name = "version")] public string Version;
+    [DataMember(Name = "author")] public string Author;
     [DataMember(Name = "update_url")] public string UpdateUrl;
     [DataMember(Name = "permissions")] public string[] Permissions;
     [DataMember(Name = "host_permissions")] public string[] HostPermissions;
@@ -127,6 +128,9 @@ public class BrowserExtension {
     public string Reasons = "";
     public string FolderPath = "";
     public bool Sideloaded;
+    public bool IsBuiltIn;
+    public bool IsMod;
+    public string Key { get { return Browser + "|" + Profile + "|" + Id; } }
 }
 
 public class ConnRecord {
@@ -808,7 +812,8 @@ public static class Logic {
     };
 
     static readonly string[] TrustedUpdateHosts = {
-        "clients2.google.com", "edge.microsoft.com", "autoupdate.geo.opera.com", "go-updater.brave.com"
+        "clients2.google.com", "edge.microsoft.com", "autoupdate.geo.opera.com",
+        "extension-updates.opera.com", "api.gx.me", "go-updater.brave.com"
     };
 
     public static BrowserExtension ParseExtensionManifest(string json, string browser, string profile, string id,
@@ -867,21 +872,39 @@ public static class Logic {
             }
             bool sideloaded = !hasVerifiedContents && !trustedUpdate;
             bool sensitivePerms = flagged.Count > 0;
+            bool isMod = Regex.IsMatch(json, "\"mod\"\\s*:\\s*\\{", RegexOptions.IgnoreCase);
+            bool operaUpd = !string.IsNullOrEmpty(dto.UpdateUrl)
+                && dto.UpdateUrl.IndexOf("extension-updates.opera.com", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool operaAuth = (!string.IsNullOrEmpty(dto.Author)
+                    && (dto.Author.IndexOf("Opera Software", StringComparison.OrdinalIgnoreCase) >= 0
+                        || dto.Author.IndexOf("Opera Norway", StringComparison.OrdinalIgnoreCase) >= 0))
+                || (!string.IsNullOrEmpty(dto.Name)
+                    && (dto.Name.IndexOf("Opera Software", StringComparison.OrdinalIgnoreCase) >= 0
+                        || dto.Name.IndexOf("Opera Norway", StringComparison.OrdinalIgnoreCase) >= 0));
+            bool isOperaBuiltIn = operaUpd && (operaAuth || (hasVerifiedContents && (browser ?? "").StartsWith("Opera", StringComparison.OrdinalIgnoreCase)));
 
             string risk;
-            if ((sideloaded && (broadHost || sensitivePerms))
-                || (broadHost && (hasCookies || hasWebReq || hasNative || hasDebugger || hasProxy))) {
-                risk = "High";
-            } else if (sideloaded || broadHost || hasCookies || hasNative || hasClipboard || hasDebugger || hasProxy) {
-                risk = "Medium";
-            } else {
-                risk = "Low";
-            }
-
             var reasons = new List<string>();
-            if (sideloaded) reasons.Add("Sideloaded / unverified");
-            if (broadHost) reasons.Add("All websites access");
-            if (flagged.Count > 0) reasons.Add(string.Join(", ", flagged.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+            if (isOperaBuiltIn) {
+                risk = "Built-in";
+                reasons.Add("Official Opera built-in component");
+                if (flagged.Count > 0) reasons.Add(string.Join(", ", flagged.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+            } else if (isMod && !broadHost && !sensitivePerms && !sideloaded) {
+                risk = "Low";
+                reasons.Add("Opera GX Mod (theme/sound)");
+            } else {
+                if ((sideloaded && (broadHost || sensitivePerms))
+                    || (broadHost && (hasCookies || hasWebReq || hasNative || hasDebugger || hasProxy))) {
+                    risk = "High";
+                } else if (sideloaded || broadHost || hasCookies || hasNative || hasClipboard || hasDebugger || hasProxy) {
+                    risk = "Medium";
+                } else {
+                    risk = "Low";
+                }
+                if (sideloaded) reasons.Add("Sideloaded / unverified");
+                if (broadHost) reasons.Add("All websites access");
+                if (flagged.Count > 0) reasons.Add(string.Join(", ", flagged.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+            }
 
             string name = !string.IsNullOrEmpty(resolvedName) ? resolvedName : (dto.Name ?? id);
             if (name.StartsWith("__MSG_", StringComparison.OrdinalIgnoreCase)) name = id;
@@ -895,7 +918,9 @@ public static class Logic {
                 Risk = risk,
                 Reasons = reasons.Count == 0 ? "Standard permissions" : string.Join(" · ", reasons.ToArray()),
                 FolderPath = folderPath ?? "",
-                Sideloaded = sideloaded
+                Sideloaded = isOperaBuiltIn ? false : sideloaded,
+                IsBuiltIn = isOperaBuiltIn,
+                IsMod = isMod
             };
         } catch {
             return null;
