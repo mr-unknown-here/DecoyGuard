@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.0.0.0")]
-[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyVersion("3.1.0.0")]
+[assembly: AssemblyFileVersion("3.1.0.0")]
 
 namespace DecoyGuard {
 static class T {
@@ -480,13 +480,13 @@ class Main : Form {
     string page = "";
 
     // Home
-    Panel banner;
-    Label bTitle, bSub;
-    Btn bFix, bCut;
+    Panel banner, updateBar;
+    Label bTitle, bSub, updTitle;
+    Btn bFix, bCut, bUpdateNow, bUpdateNotes, sideUpdateBtn;
     Tile tAv, tFw, tPorts;
-    SwitchRow sGuard, sStop, sKeep, sIn, sAuto;
+    SwitchRow sGuard, sStop, sKeep, sIn, sAuto, sUpdates;
     Color shield = T.Muted;
-    bool shieldOk;
+    bool shieldOk, updating;
 
     // Decoys & Rules
     string rulesTab = "decoys";
@@ -506,10 +506,12 @@ class Main : Form {
     Label netNote;
 
     // Startup
-    class StartRow { public StartupItem I; public SigInfo Sig; public string Check; public bool Odd; }
+    class StartRow { public StartupItem I; public SigInfo Sig; public string Check; public bool Odd; public string StatusText; }
     List<StartRow> startCache = new List<StartRow>();
     Grid gStart;
     SearchBox startSearch;
+    ComboBox startFilter;
+    Btn bStartToggle, bStartStop, bStartRun;
 
     // Scan
     Grid gThreat;
@@ -583,9 +585,17 @@ class Main : Form {
 
         var ver = T.Lbl("Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2) + " (Local)", 12, T.Muted);
         ver.Dock = DockStyle.Bottom;
-        ver.Height = T.P(34);
+        ver.Height = T.P(30);
         ver.Padding = new Padding(T.P(20), 0, 0, 0);
+
+        var updWrap = new Panel { Dock = DockStyle.Bottom, Height = T.P(42), Padding = new Padding(T.P(14), T.P(4), T.P(14), T.P(4)) };
+        sideUpdateBtn = new Btn("Check updates", CheckUpdatesClick);
+        sideUpdateBtn.Dock = DockStyle.Fill;
+        sideUpdateBtn.Margin = Padding.Empty;
+        updWrap.Controls.Add(sideUpdateBtn);
+
         side.Controls.Add(ver);
+        side.Controls.Add(updWrap);
 
         foreach (Panel p in pages.Values) { p.Visible = false; body.Controls.Add(p); }
 
@@ -615,6 +625,7 @@ class Main : Form {
         en.Changed += () => Post(ShowState);
 
         ReadOldLog();
+        Win.CleanupOldUpdateFiles(en.StateDir, null);
         Go("Home");
         ShowState();
         en.Start();
@@ -794,9 +805,101 @@ class Main : Form {
         sAuto = new SwitchRow("Start with Windows", "Runs quietly in the notification area when you sign in", on => {
             if (on || Ask("Stop starting with Windows?\n\nDecoyGuard will not run until you launch it manually.")) Work("Changing startup...", () => en.SetAutoStart(on));
         });
+        sUpdates = new SwitchRow("Check for updates on GitHub", "Checks github.com/mr-unknown-here/DecoyGuard over HTTPS and verifies SHA-256 before updating", on => {
+            en.SetAutoCheckUpdates(on);
+            ShowState();
+        });
 
-        Stack(p, banner, tiles, new Panel { Dock = DockStyle.Top, Height = T.P(12) }, sGuard, sStop, sKeep, sIn, sAuto);
+        updateBar = new Panel { Dock = DockStyle.Top, Height = T.P(52), BackColor = Color.FromArgb(0x1B, 0x2E, 0x27), Visible = false };
+        updTitle = T.Lbl("Update available", 14, T.Good, true);
+        bUpdateNow = new Btn("Update now", StartUpdate, T.Good);
+        bUpdateNotes = new Btn("Release notes", ShowUpdateNotes);
+        updateBar.Controls.AddRange(new Control[] { updTitle, bUpdateNow, bUpdateNotes });
+        updateBar.Layout += (s, e) => LayoutUpdateBar();
+
+        Stack(p, banner, new Panel { Dock = DockStyle.Top, Height = T.P(8) }, updateBar, tiles, new Panel { Dock = DockStyle.Top, Height = T.P(12) }, sGuard, sStop, sKeep, sIn, sAuto, sUpdates);
         return p;
+    }
+
+    void LayoutUpdateBar() {
+        if (bUpdateNow == null || bUpdateNotes == null || updTitle == null) return;
+        int right = updateBar.Width - T.P(16);
+        bUpdateNow.Location = new Point(right - bUpdateNow.Width, (updateBar.Height - bUpdateNow.Height) / 2);
+        bUpdateNotes.Location = new Point(bUpdateNow.Left - bUpdateNotes.Width - T.P(8), (updateBar.Height - bUpdateNotes.Height) / 2);
+        updTitle.SetBounds(T.P(16), T.P(15), Math.Max(80, bUpdateNotes.Left - T.P(26)), T.P(24));
+    }
+
+    void CheckUpdatesClick() {
+        if (en.AvailableUpdate != null && en.AvailableUpdate.IsNewer) {
+            StartUpdate();
+            return;
+        }
+        Work("Checking GitHub for updates...", () => {
+            ReleaseInfo rel = en.CheckForUpdates(true);
+            Post(() => {
+                if (rel != null && rel.IsNewer) {
+                    Say("Update available: DecoyGuard " + rel.Tag, T.Good);
+                    if (Ask("DecoyGuard " + rel.Tag + " is available on GitHub (current v" + Win.VersionOf(Win.Me) + ").\n\nDownload and install it now?", "Update now", "Later")) {
+                        StartUpdate();
+                    }
+                } else {
+                    Say("You are running the latest version (v" + Win.VersionOf(Win.Me) + ").", T.Good);
+                }
+            });
+        });
+    }
+
+    void ShowUpdateNotes() {
+        ReleaseInfo rel = en.AvailableUpdate;
+        if (rel == null) return;
+        string body = "Version:   " + rel.Tag + " (current: v" + Win.VersionOf(Win.Me) + ")"
+            + "\r\nRelease:   " + rel.HtmlUrl
+            + "\r\nSHA-256:   " + (string.IsNullOrEmpty(rel.ExpectedSha256) ? "Not listed" : rel.ExpectedSha256)
+            + "\r\n\r\n" + (rel.Notes ?? "");
+        DarkDialog.ShowDetails(this, "DecoyGuard " + rel.Tag + " Release Notes", body, rel.ExpectedSha256);
+    }
+
+    void StartUpdate() {
+        if (updating) return;
+        ReleaseInfo rel = en.AvailableUpdate;
+        if (rel == null || !rel.IsNewer) { CheckUpdatesClick(); return; }
+        string hashNote = string.IsNullOrEmpty(rel.ExpectedSha256)
+            ? "Note: No SHA-256 checksum was listed in the release notes; the download will still be verified against GitHub HTTPS and version checks."
+            : "SHA-256 will be verified automatically:\n" + rel.ExpectedSha256;
+        if (!Ask("Update DecoyGuard from v" + Win.VersionOf(Win.Me) + " to " + rel.Tag + "?\n\n" + hashNote + "\n\nDecoyGuard will restart automatically once complete.", "Download & Update", "Cancel"))
+            return;
+
+        updating = true;
+        bUpdateNow.Enabled = false;
+        sideUpdateBtn.Enabled = false;
+        Say("Downloading DecoyGuard " + rel.Tag + "...", T.Muted);
+
+        Task.Run(() => {
+            string oldPath = null;
+            Exception err = null;
+            try {
+                oldPath = en.ApplyAvailableUpdate(pct => Post(() => Say("Downloading DecoyGuard " + rel.Tag + "... " + pct + "%", T.Muted)));
+            } catch (Exception x) {
+                err = x.InnerException ?? x;
+            }
+            Post(() => {
+                updating = false;
+                bUpdateNow.Enabled = true;
+                sideUpdateBtn.Enabled = true;
+                if (err != null) {
+                    Say("Update failed: " + err.Message, T.Bad);
+                    DarkDialog.ShowInfo(this, "DecoyGuard Update Failed", err.Message);
+                    return;
+                }
+                try {
+                    Process.Start(new ProcessStartInfo(Win.Me, "--after-update \"" + oldPath + "\"") { UseShellExecute = false });
+                } catch (Exception x) {
+                    DarkDialog.ShowInfo(this, "DecoyGuard Updated", "Update installed! Please reopen DecoyGuard manually.\n\n" + x.Message);
+                }
+                exiting = true;
+                Close();
+            });
+        });
     }
 
     void LayoutBanner() {
@@ -874,6 +977,22 @@ class Main : Form {
         sKeep.Sw.Checked = en.KeepOn;
         sIn.Sw.Checked = en.BlockInbound;
         sAuto.Sw.Checked = en.AutoStart;
+        sUpdates.Sw.Checked = en.AutoCheckUpdates;
+
+        ReleaseInfo upd = en.AvailableUpdate;
+        bool hasUpd = upd != null && upd.IsNewer;
+        updateBar.Visible = hasUpd;
+        if (hasUpd) {
+            updTitle.Text = "Update available: DecoyGuard " + upd.Tag + " (current v" + Win.VersionOf(Win.Me) + ")";
+            sideUpdateBtn.Text = "Update: " + upd.Tag;
+            sideUpdateBtn.BackColor = T.Good;
+            sideUpdateBtn.ForeColor = T.Side;
+            LayoutUpdateBar();
+        } else {
+            sideUpdateBtn.Text = "Check updates";
+            sideUpdateBtn.BackColor = T.Raised;
+            sideUpdateBtn.ForeColor = T.Text;
+        }
 
         bFix.Visible = en.Ready && !(en.Watching && en.KeepOn && en.AutoStart);
         string ft = shieldOk ? "Finish setup" : "Turn on protection";
@@ -1125,27 +1244,93 @@ class Main : Form {
 
     // ---- Startup ----
     Panel BuildStartup() {
-        var p = Page("Startup apps", "Registry Run keys, Startup folders (with .lnk targets), Winlogon, and non-system Scheduled Tasks.");
-        startSearch = new SearchBox(220);
+        var p = Page("Startup apps", "Registry Run, Startup folders (.lnk), Microsoft Store apps, Winlogon, and Scheduled Tasks.");
+        startSearch = new SearchBox(170);
         startSearch.TextChanged += (s, e) => RenderStartup();
-        var lbl = T.Lbl("Filter:", 13, T.Muted);
-        lbl.Width = T.P(44); lbl.Height = T.P(30); lbl.TextAlign = ContentAlignment.MiddleRight;
 
-        gStart = new Grid("Name", 22, "Check", 26, "Source", 18, "Command", 46);
+        startFilter = new ComboBox {
+            Width = T.P(105),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = T.Card,
+            ForeColor = T.Text,
+            FlatStyle = FlatStyle.Flat,
+            Font = T.F(13),
+            Margin = new Padding(0, T.P(3), T.P(8), T.P(6))
+        };
+        startFilter.Items.AddRange(new object[] { "All", "Enabled", "Disabled", "Running", "Suspicious" });
+        startFilter.SelectedIndex = 0;
+        startFilter.SelectedIndexChanged += (s, e) => RenderStartup();
+
+        gStart = new Grid("Name", 20, "Status", 15, "Check", 22, "Source", 17, "Command", 36);
+        gStart.SelectionChanged += (s, e) => UpdateStartupButtons();
+        gStart.DoubleClick += (s, e) => InspectStart();
+
         var menu = DarkDialog.NewMenu();
+        menu.Items.Add("Enable / Disable at startup", null, (s, e) => ToggleSelectedStartup());
+        menu.Items.Add("Stop running app", null, (s, e) => StopSelectedStartup());
+        menu.Items.Add("Start app now", null, (s, e) => StartSelectedStartup());
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Inspect details", null, (s, e) => InspectStart());
         menu.Items.Add("Show file", null, (s, e) => { var r = gStart.Picked as StartRow; if (r != null) ShowFile(r.I.TargetPath != "" ? r.I.TargetPath : r.I.Path); });
         menu.Items.Add("Copy SHA-256", null, (s, e) => { var r = gStart.Picked as StartRow; if (r != null) CopySha256(r.I.TargetPath != "" ? r.I.TargetPath : r.I.Path); });
         gStart.ContextMenuStrip = menu;
 
-        Stack(p, Bar(
-            new Btn("Details", InspectStart),
-            new Btn("Show file", () => { var s = gStart.Picked as StartRow; if (s == null) Say("Select an item first.", T.Warn); else ShowFile(s.I.TargetPath != "" ? s.I.TargetPath : s.I.Path); }),
-            new Btn("Startup Settings", () => Process.Start("ms-settings:startupapps")),
-            new Btn("Refresh", LoadStartup),
-            lbl, startSearch
-        ), gStart);
+        bStartToggle = new Btn("Disable startup", ToggleSelectedStartup);
+        bStartStop = new Btn("Stop app", StopSelectedStartup, T.Bad);
+        bStartRun = new Btn("Start app", StartSelectedStartup, T.Good);
+
+        var topBar = Bar(startFilter, startSearch, new Btn("Refresh", LoadStartup), new Btn("Startup Settings", () => Process.Start("ms-settings:startupapps")));
+        var actBar = Bar(bStartToggle, bStartStop, bStartRun, new Btn("Details", InspectStart),
+            new Btn("Show file", () => { var s = gStart.Picked as StartRow; if (s == null) Say("Select an item first.", T.Warn); else ShowFile(s.I.TargetPath != "" ? s.I.TargetPath : s.I.Path); }));
+        actBar.Dock = DockStyle.Bottom;
+        actBar.Padding = new Padding(0, T.P(10), 0, 0);
+        actBar.Height = T.P(54);
+
+        Stack(p, topBar, actBar, gStart);
+        UpdateStartupButtons();
         return p;
+    }
+
+    void UpdateStartupButtons() {
+        var r = gStart.Picked as StartRow;
+        if (r == null) {
+            bStartToggle.Enabled = false;
+            bStartToggle.Text = "Disable startup";
+            bStartToggle.Width = TextRenderer.MeasureText(bStartToggle.Text, bStartToggle.Font).Width + T.P(26);
+            bStartStop.Enabled = false;
+            bStartRun.Enabled = false;
+            return;
+        }
+        bStartToggle.Enabled = r.I.CanToggle;
+        bStartToggle.Text = r.I.Enabled ? "Disable startup" : "Enable startup";
+        bStartToggle.Width = TextRenderer.MeasureText(bStartToggle.Text, bStartToggle.Font).Width + T.P(26);
+        bStartStop.Enabled = r.I.Running;
+        bStartRun.Enabled = (r.I.Kind != "Winlogon");
+    }
+
+    void ToggleSelectedStartup() {
+        var r = gStart.Picked as StartRow;
+        if (r == null) { Say("Select an item first.", T.Warn); return; }
+        if (!r.I.CanToggle) { Say("This entry is managed by Windows policy and cannot be toggled here.", T.Warn); return; }
+        bool target = !r.I.Enabled;
+        Work((target ? "Enabling '" : "Disabling '") + r.I.Name + "'...", () => en.SetStartupEnabled(r.I, target), LoadStartup);
+    }
+
+    void StopSelectedStartup() {
+        var r = gStart.Picked as StartRow;
+        if (r == null) { Say("Select an item first.", T.Warn); return; }
+        if (!r.I.Running) { Say("'" + r.I.Name + "' is not currently running.", T.Warn); return; }
+        if (!Ask("Stop all running processes for '" + r.I.Name + "'?\n\nUnsaved work in this app may be lost.", "Stop app", "Cancel", true)) return;
+        Work("Stopping '" + r.I.Name + "'...", () => {
+            int n = en.StopStartupApp(r.I);
+            Post(() => Say(n > 0 ? ("Stopped " + n + " process(es) for '" + r.I.Name + "'.") : ("No running process found for '" + r.I.Name + "'."), n > 0 ? T.Good : T.Warn));
+        }, LoadStartup);
+    }
+
+    void StartSelectedStartup() {
+        var r = gStart.Picked as StartRow;
+        if (r == null) { Say("Select an item first.", T.Warn); return; }
+        Work("Starting '" + r.I.Name + "'...", () => en.StartStartupApp(r.I), LoadStartup);
     }
 
     void InspectStart() {
@@ -1153,9 +1338,12 @@ class Main : Form {
         if (s == null) { Say("Select an item first.", T.Warn); return; }
         string target = string.IsNullOrEmpty(s.I.TargetPath) ? s.I.Path : s.I.TargetPath;
         Work("Gathering details...", () => {
-            string sha = Win.Sha256(target);
+            string sha = File.Exists(target) ? Win.Sha256(target) : "";
             string body = "Name:      " + s.I.Name
+                + "\r\nStatus:    " + s.StatusText + (s.I.RunningPid > 0 ? " (PID " + s.I.RunningPid + ")" : "")
+                + "\r\nType:      " + s.I.Kind
                 + "\r\nSource:    " + s.I.Where
+                + "\r\nHive:      " + s.I.Hive
                 + "\r\nCheck:     " + s.Check
                 + "\r\nPath:      " + target
                 + "\r\nCommand:   " + s.I.Command
@@ -1166,36 +1354,60 @@ class Main : Form {
 
     void LoadStartup() {
         var rows = new List<StartRow>();
-        Work("Reading persistence entries...", () => {
+        Work("Reading startup & persistence entries...", () => {
             foreach (StartupItem i in Win.Startup()) {
                 string target = Environment.ExpandEnvironmentVariables(string.IsNullOrEmpty(i.TargetPath) ? i.Path : i.TargetPath);
-                SigInfo sig = Win.CheckSignature(target);
+                SigInfo sig = File.Exists(target) ? Win.CheckSignature(target) : new SigInfo { Status = SigStatus.Unsigned };
                 bool odd;
-                string c = Logic.Describe(target, sig, en.F, out odd);
+                string c;
+                if (i.Kind == "StoreApp" && !string.IsNullOrEmpty(i.PackageRoot)
+                    && sig.Status != SigStatus.Revoked && sig.Status != SigStatus.Invalid
+                    && sig.Status == SigStatus.Unsigned) {
+                    odd = false;
+                    c = "Microsoft Store app";
+                } else {
+                    c = Logic.Describe(target, sig, en.F, out odd);
+                }
                 if (Logic.IsSuspiciousCommand(i.Command) || i.Name.Contains("(modified)")) {
                     odd = true;
                     c = "SUSPICIOUS: " + c;
                 }
-                rows.Add(new StartRow { I = i, Sig = sig, Check = c, Odd = odd });
+                string statusText = (i.Enabled ? "Enabled" : "Disabled") + (i.Running ? " · Running" : "");
+                rows.Add(new StartRow { I = i, Sig = sig, Check = c, Odd = odd, StatusText = statusText });
             }
         }, () => { startCache = rows; RenderStartup(); });
     }
 
     void RenderStartup() {
         string q = (startSearch.Text ?? "").Trim().ToLowerInvariant();
-        var filtered = startCache.Where(r => q == ""
-            || (r.I.Name ?? "").ToLowerInvariant().Contains(q)
-            || (r.Check ?? "").ToLowerInvariant().Contains(q)
-            || (r.I.Where ?? "").ToLowerInvariant().Contains(q)
-            || (r.I.Command ?? "").ToLowerInvariant().Contains(q))
-            .OrderByDescending(r => r.Odd)
+        string filt = startFilter.SelectedItem as string ?? "All";
+        var filtered = startCache.Where(r =>
+            (filt == "All"
+                || (filt == "Enabled" && r.I.Enabled)
+                || (filt == "Disabled" && !r.I.Enabled)
+                || (filt == "Running" && r.I.Running)
+                || (filt == "Suspicious" && r.Odd))
+            && (q == ""
+                || (r.I.Name ?? "").ToLowerInvariant().Contains(q)
+                || (r.StatusText ?? "").ToLowerInvariant().Contains(q)
+                || (r.Check ?? "").ToLowerInvariant().Contains(q)
+                || (r.I.Where ?? "").ToLowerInvariant().Contains(q)
+                || (r.I.Command ?? "").ToLowerInvariant().Contains(q)))
+            .OrderByDescending(r => r.Odd && r.I.Enabled)
+            .ThenByDescending(r => r.I.Running)
+            .ThenByDescending(r => r.I.Enabled)
             .ThenBy(r => r.I.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         gStart.Fill(filtered,
-            r => new[] { r.I.Name, r.Check, r.I.Where, r.I.Command },
+            r => new[] { r.I.Name, r.StatusText, r.Check, r.I.Where, r.I.Command },
             r => r.I.Key,
-            r => (r.Check.StartsWith("SUSPICIOUS") || (r.Sig != null && r.Sig.Status == SigStatus.Revoked)) ? T.Bad : (r.Odd ? T.Warn : T.Text));
+            r => (r.Check.StartsWith("SUSPICIOUS") || (r.Sig != null && r.Sig.Status == SigStatus.Revoked)) ? T.Bad
+                : (r.Odd && r.I.Enabled) ? T.Warn
+                : (r.I.Running && r.I.Enabled) ? T.Good
+                : (!r.I.Enabled) ? T.Muted
+                : T.Text);
+        UpdateStartupButtons();
     }
 
     // ---- Scan ----
@@ -1504,6 +1716,9 @@ static class Program {
             try { File.ReadAllText(a[1]); } catch { }
             Thread.Sleep(4000);
             return;
+        }
+        if (a.Length == 2 && a[0] == "--after-update") {
+            try { Win.CleanupOldUpdateFiles(Win.PrepareStateDir(), a[1]); } catch { }
         }
 
         Application.EnableVisualStyles();

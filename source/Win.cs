@@ -39,6 +39,8 @@ public class ProcInfo {
 // Everything that talks to Windows. DecoyGuard opens no listening port and contacts no remote server.
 public static class Win {
     public const string FileAudit = "{0CCE921D-69AE-11D9-BED3-505054503030}";
+    public const string GitHubOwner = "mr-unknown-here";
+    public const string GitHubRepo = "DecoyGuard";
     const string Group = "DecoyGuard";
     const string TaskName = "DecoyGuard";
     static readonly int[] Profiles = { 1, 2, 4 }; // domain, private, public
@@ -895,7 +897,99 @@ public static class Win {
         return l;
     }
 
-    // ---- Startup & Persistence ----
+    // ---- Startup & Persistence (Discovery + Enable/Disable + Stop/Start) ----
+    static string GetInteractiveUserSid(out string profilePath) {
+        profilePath = "";
+        string mySid = WindowsIdentity.GetCurrent().User.Value;
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\cimv2", "SELECT ProcessId FROM Win32_Process WHERE Name='explorer.exe'")) {
+                var mo = o as ManagementObject;
+                if (mo == null) continue;
+                try {
+                    object[] outSid = new object[1];
+                    uint rc = Convert.ToUInt32(mo.InvokeMethod("GetOwnerSid", outSid));
+                    if (rc != 0 || outSid[0] == null) continue;
+                    string sid = outSid[0].ToString();
+                    if (string.IsNullOrEmpty(sid)) continue;
+                    if (string.Equals(sid, mySid, StringComparison.OrdinalIgnoreCase)) continue;
+                    using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid)) {
+                        if (key != null) {
+                            string p = key.GetValue("ProfileImagePath") as string;
+                            if (!string.IsNullOrEmpty(p)) profilePath = Logic.NormalizePath(Environment.ExpandEnvironmentVariables(p));
+                        }
+                    }
+                    return sid;
+                } catch { }
+            }
+        } catch { }
+        return "";
+    }
+
+    static Dictionary<string, bool> ReadApprovedMap(RegistryKey root, string subKey) {
+        var map = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        try {
+            using (var k = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\" + subKey)) {
+                if (k == null) return map;
+                foreach (string name in k.GetValueNames()) {
+                    byte[] data = k.GetValue(name) as byte[];
+                    if (data != null && data.Length > 0) map[name] = Logic.IsStartupApprovedEnabled(data);
+                }
+            }
+        } catch { }
+        return map;
+    }
+
+    static string PackageFamilyFromFullName(string fullName) {
+        if (string.IsNullOrEmpty(fullName)) return "";
+        int firstUs = fullName.IndexOf('_');
+        int doubleUs = fullName.LastIndexOf("__", StringComparison.Ordinal);
+        if (firstUs <= 0 || doubleUs <= firstUs || doubleUs + 2 >= fullName.Length) return fullName;
+        return fullName.Substring(0, firstUs) + "_" + fullName.Substring(doubleUs + 2);
+    }
+
+    class StorePkgMeta { public string DisplayName = ""; public string RootFolder = ""; }
+
+    static Dictionary<string, StorePkgMeta> ReadStorePackagesMap(RegistryKey root) {
+        var map = new Dictionary<string, StorePkgMeta>(StringComparer.OrdinalIgnoreCase);
+        try {
+            using (var k = root.OpenSubKey(@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages")) {
+                if (k == null) return map;
+                foreach (string sub in k.GetSubKeyNames()) {
+                    try {
+                        using (var pk = k.OpenSubKey(sub)) {
+                            if (pk == null) continue;
+                            string family = PackageFamilyFromFullName(sub);
+                            string disp = pk.GetValue("DisplayName") as string ?? "";
+                            string rootDir = Logic.NormalizePath(pk.GetValue("PackageRootFolder") as string ?? "");
+                            if (!string.IsNullOrEmpty(family)) {
+                                map[family] = new StorePkgMeta { DisplayName = disp, RootFolder = rootDir };
+                            }
+                        }
+                    } catch { }
+                }
+            }
+        } catch { }
+        return map;
+    }
+
+    static string FindPrimaryExeInPackage(string pkgRoot) {
+        if (string.IsNullOrEmpty(pkgRoot) || !Directory.Exists(pkgRoot)) return "";
+        try {
+            string[] top = Directory.GetFiles(pkgRoot, "*.exe");
+            if (top.Length == 1) return Logic.NormalizePath(top[0]);
+            if (top.Length > 1) {
+                var preferred = top.Where(x => {
+                    string n = Path.GetFileNameWithoutExtension(x) ?? "";
+                    return !n.StartsWith("unins", StringComparison.OrdinalIgnoreCase)
+                        && !n.EndsWith("crashhandler", StringComparison.OrdinalIgnoreCase)
+                        && !n.EndsWith("updater", StringComparison.OrdinalIgnoreCase);
+                }).OrderByDescending(x => { try { return new FileInfo(x).Length; } catch { return 0L; } }).FirstOrDefault();
+                if (!string.IsNullOrEmpty(preferred)) return Logic.NormalizePath(preferred);
+            }
+        } catch { }
+        return "";
+    }
+
     static void ResolveShortcut(string lnkPath, out string target, out string args) {
         target = lnkPath;
         args = "";
@@ -909,60 +1003,177 @@ public static class Win {
         } catch { }
     }
 
-    public static List<StartupItem> Startup() {
-        var l = new List<StartupItem>();
-        RegistryHive[] hives = { RegistryHive.LocalMachine, RegistryHive.CurrentUser };
-        RegistryView[] views = { RegistryView.Registry64, RegistryView.Registry32 };
+    static void EnumerateRunKeys(RegistryKey root, string hiveLabel, string wherePrefix, RegistryView view, bool is32, List<StartupItem> outList) {
+        string approvedSub = is32 ? "Run32" : "Run";
+        Dictionary<string, bool> approved = ReadApprovedMap(root, approvedSub);
         string[] runKeys = { "Run", "RunOnce" };
+        foreach (string key in runKeys) {
+            try {
+                using (var k = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\" + key)) {
+                    if (k == null) continue;
+                    foreach (string n in k.GetValueNames()) {
+                        string c = Convert.ToString(k.GetValue(n)) ?? "";
+                        string prog = Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(c));
+                        bool enabled = true;
+                        bool enVal;
+                        if (key == "Run" && approved.TryGetValue(n, out enVal)) enabled = enVal;
+                        string where = wherePrefix
+                            + (is32 ? " (32-bit)" : "")
+                            + (key == "RunOnce" ? " (once)" : "");
+                        outList.Add(new StartupItem {
+                            Name = n,
+                            Command = c,
+                            Path = prog,
+                            TargetPath = prog,
+                            Where = where,
+                            Kind = "Run",
+                            Enabled = enabled,
+                            CanToggle = (key == "Run"),
+                            Hive = hiveLabel,
+                            ApprovedSubKey = approvedSub,
+                            ValueName = n
+                        });
+                    }
+                }
+            } catch { }
+        }
+    }
 
-        foreach (RegistryHive hive in hives) {
-            foreach (RegistryView view in views) {
-                foreach (string key in runKeys) {
+    static void EnumerateStartupFolder(string dir, string hiveLabel, string whereLabel, RegistryKey approvedRoot, List<StartupItem> outList) {
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+        Dictionary<string, bool> approved = ReadApprovedMap(approvedRoot, "StartupFolder");
+        try {
+            foreach (string x in Directory.GetFiles(dir)) {
+                if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                string fileName = Path.GetFileName(x);
+                string target = x;
+                string args = "";
+                string cmd = x;
+                if (x.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) {
+                    ResolveShortcut(x, out target, out args);
+                    cmd = string.IsNullOrEmpty(args) ? target : "\"" + target + "\" " + args;
+                }
+                bool enabled = true;
+                bool enVal;
+                if (approved.TryGetValue(fileName, out enVal)) enabled = enVal;
+                outList.Add(new StartupItem {
+                    Name = fileName,
+                    Command = cmd,
+                    Path = x,
+                    TargetPath = target,
+                    Where = whereLabel,
+                    Kind = "StartupFolder",
+                    Enabled = enabled,
+                    CanToggle = true,
+                    Hive = hiveLabel,
+                    ApprovedSubKey = "StartupFolder",
+                    ValueName = fileName
+                });
+            }
+        } catch { }
+    }
+
+    static void EnumerateStoreStartupTasks(RegistryKey root, string hiveLabel, List<StartupItem> outList) {
+        Dictionary<string, StorePkgMeta> pkgMap = ReadStorePackagesMap(root);
+        try {
+            using (var am = root.OpenSubKey(@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData")) {
+                if (am == null) return;
+                foreach (string pkg in am.GetSubKeyNames()) {
                     try {
-                        using (var b = RegistryKey.OpenBaseKey(hive, view))
-                        using (var k = b.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\" + key)) {
-                            if (k == null) continue;
-                            foreach (string n in k.GetValueNames()) {
-                                string c = Convert.ToString(k.GetValue(n)) ?? "";
-                                string prog = Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(c));
-                                string where = (hive == RegistryHive.CurrentUser ? "User registry" : "Machine registry")
-                                    + (view == RegistryView.Registry32 ? " (32-bit)" : "")
-                                    + (key == "RunOnce" ? " (once)" : "");
-                                l.Add(new StartupItem { Name = n, Command = c, Path = prog, TargetPath = prog, Where = where });
+                        using (var pkgKey = am.OpenSubKey(pkg)) {
+                            if (pkgKey == null) continue;
+                            foreach (string taskId in pkgKey.GetSubKeyNames()) {
+                                try {
+                                    using (var tk = pkgKey.OpenSubKey(taskId)) {
+                                        if (tk == null) continue;
+                                        object rawState = tk.GetValue("State");
+                                        if (rawState == null) continue;
+                                        int state = Convert.ToInt32(rawState);
+                                        StorePkgMeta meta;
+                                        pkgMap.TryGetValue(pkg, out meta);
+                                        string disp = meta != null ? meta.DisplayName : "";
+                                        string pkgRoot = meta != null ? meta.RootFolder : "";
+                                        string primaryExe = FindPrimaryExeInPackage(pkgRoot);
+                                        string target = !string.IsNullOrEmpty(primaryExe) ? primaryExe : pkgRoot;
+                                        string name = Logic.FriendlyStoreName(pkg, disp);
+                                        bool canToggle = (state != 3 && state != 4); // disabled/enabled by policy cannot be toggled here
+                                        outList.Add(new StartupItem {
+                                            Name = name,
+                                            Command = !string.IsNullOrEmpty(target) ? target : (pkg + "\\" + taskId),
+                                            Path = target,
+                                            TargetPath = target,
+                                            Where = "Microsoft Store app",
+                                            Kind = "StoreApp",
+                                            Enabled = Logic.IsStoreStartupEnabled(state),
+                                            CanToggle = canToggle,
+                                            Hive = hiveLabel,
+                                            ValueName = pkg + "\\" + taskId,
+                                            PackageRoot = pkgRoot
+                                        });
+                                    }
+                                } catch { }
                             }
                         }
                     } catch { }
                 }
             }
-        }
+        } catch { }
+    }
 
-        // Startup folders (with .lnk resolution)
-        Environment.SpecialFolder[] folders = { Environment.SpecialFolder.Startup, Environment.SpecialFolder.CommonStartup };
-        foreach (Environment.SpecialFolder sf in folders) {
+    public static List<StartupItem> Startup() {
+        var l = new List<StartupItem>();
+
+        string interactiveProfile;
+        string interactiveSid = GetInteractiveUserSid(out interactiveProfile);
+
+        // 1. Registry Run / RunOnce (HKLM 64+32, HKCU 64+32, and interactive HKU\<SID> if elevated as separate admin)
+        RegistryView[] views = { RegistryView.Registry64, RegistryView.Registry32 };
+        foreach (RegistryView view in views) {
+            bool is32 = (view == RegistryView.Registry32);
             try {
-                string dir = Environment.GetFolderPath(sf);
-                if (!Directory.Exists(dir)) continue;
-                foreach (string x in Directory.GetFiles(dir)) {
-                    if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
-                    string target = x;
-                    string args = "";
-                    string cmd = x;
-                    if (x.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) {
-                        ResolveShortcut(x, out target, out args);
-                        cmd = string.IsNullOrEmpty(args) ? target : "\"" + target + "\" " + args;
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view)) {
+                    EnumerateRunKeys(b, "HKLM", "Machine registry", view, is32, l);
+                }
+            } catch { }
+            try {
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view)) {
+                    EnumerateRunKeys(b, "HKCU", "User registry", view, is32, l);
+                }
+            } catch { }
+        }
+        if (!string.IsNullOrEmpty(interactiveSid)) {
+            try {
+                using (var u = Registry.Users.OpenSubKey(interactiveSid)) {
+                    if (u != null) {
+                        EnumerateRunKeys(u, @"HKU\" + interactiveSid, "Signed-in user registry", RegistryView.Registry64, false, l);
+                        EnumerateStoreStartupTasks(u, @"HKU\" + interactiveSid, l);
                     }
-                    l.Add(new StartupItem {
-                        Name = Path.GetFileName(x),
-                        Command = cmd,
-                        Path = x,
-                        TargetPath = target,
-                        Where = sf == Environment.SpecialFolder.CommonStartup ? "All-users Startup folder" : "User Startup folder"
-                    });
                 }
             } catch { }
         }
 
-        // Winlogon Userinit / Shell
+        // 2. Startup folders (with .lnk resolution + StartupApproved state)
+        try {
+            using (var cu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64)) {
+                EnumerateStartupFolder(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "HKCU", "User Startup folder", cu, l);
+                EnumerateStoreStartupTasks(cu, "HKCU", l);
+            }
+        } catch { }
+        try {
+            using (var lm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) {
+                EnumerateStartupFolder(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup), "HKLM", "All-users Startup folder", lm, l);
+            }
+        } catch { }
+        if (!string.IsNullOrEmpty(interactiveSid) && !string.IsNullOrEmpty(interactiveProfile)) {
+            string iStartup = Path.Combine(interactiveProfile, @"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+            try {
+                using (var u = Registry.Users.OpenSubKey(interactiveSid)) {
+                    if (u != null) EnumerateStartupFolder(iStartup, @"HKU\" + interactiveSid, "Signed-in user Startup folder", u, l);
+                }
+            } catch { }
+        }
+
+        // 3. Winlogon Userinit / Shell
         try {
             using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
             using (var k = b.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon")) {
@@ -974,12 +1185,20 @@ public static class Win {
                         string expectedUi = win + @"\system32\userinit.exe,";
                         string first = ui.Split(',')[0].Trim();
                         string resolved = string.IsNullOrEmpty(first) ? "" : Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(first));
-                        if (!string.Equals(ui, expectedUi, StringComparison.OrdinalIgnoreCase)
-                            && !string.Equals(ui.TrimEnd(','), expectedUi.TrimEnd(','), StringComparison.OrdinalIgnoreCase)) {
-                            l.Add(new StartupItem { Name = "Userinit (modified)", Command = ui, Path = resolved, TargetPath = resolved, Where = "Winlogon" });
-                        } else {
-                            l.Add(new StartupItem { Name = "Userinit", Command = ui, Path = resolved, TargetPath = resolved, Where = "Winlogon" });
-                        }
+                        bool modified = !string.Equals(ui, expectedUi, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(ui.TrimEnd(','), expectedUi.TrimEnd(','), StringComparison.OrdinalIgnoreCase);
+                        l.Add(new StartupItem {
+                            Name = modified ? "Userinit (modified)" : "Userinit",
+                            Command = ui,
+                            Path = resolved,
+                            TargetPath = resolved,
+                            Where = "Winlogon",
+                            Kind = "Winlogon",
+                            Enabled = true,
+                            CanToggle = false,
+                            Hive = "HKLM",
+                            ValueName = "Userinit"
+                        });
                     }
                     if (!string.IsNullOrEmpty(sh)) {
                         string resolved = string.Equals(sh, "explorer.exe", StringComparison.OrdinalIgnoreCase)
@@ -987,13 +1206,24 @@ public static class Win {
                             : Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(sh));
                         bool isDefault = string.Equals(sh, "explorer.exe", StringComparison.OrdinalIgnoreCase)
                             || Logic.Same(sh, win + @"\explorer.exe");
-                        l.Add(new StartupItem { Name = isDefault ? "Shell" : "Shell (modified)", Command = sh, Path = resolved, TargetPath = resolved, Where = "Winlogon" });
+                        l.Add(new StartupItem {
+                            Name = isDefault ? "Shell" : "Shell (modified)",
+                            Command = sh,
+                            Path = resolved,
+                            TargetPath = resolved,
+                            Where = "Winlogon",
+                            Kind = "Winlogon",
+                            Enabled = true,
+                            CanToggle = false,
+                            Hive = "HKLM",
+                            ValueName = "Shell"
+                        });
                     }
                 }
             }
         } catch { }
 
-        // Scheduled Tasks (non-default Microsoft\Windows tasks + suspicious ones)
+        // 4. Scheduled Tasks (both Enabled and Disabled non-system tasks)
         try {
             object sched = Com("Schedule.Service");
             Call(sched, "Connect");
@@ -1002,7 +1232,42 @@ public static class Win {
             WalkTasks(root, @"\", f, l, 0);
         } catch { }
 
-        return l;
+        // Deduplicate by stable Key
+        var dedup = new List<StartupItem>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (StartupItem item in l) {
+            if (seen.Add(item.Key)) dedup.Add(item);
+        }
+
+        // Snapshot running processes once so every item shows accurate live Running state
+        var procs = new List<Tuple<int, string>>();
+        foreach (Process p in Process.GetProcesses()) {
+            using (p) {
+                try {
+                    if (p.Id <= 4) continue;
+                    string path = ProgramPath(p.Id);
+                    if (!string.IsNullOrEmpty(path)) procs.Add(Tuple.Create(p.Id, path));
+                } catch { }
+            }
+        }
+        foreach (StartupItem item in dedup) {
+            for (int i = 0; i < procs.Count; i++) {
+                var pr = procs[i];
+                bool match = false;
+                if (item.Kind == "StoreApp" && !string.IsNullOrEmpty(item.PackageRoot) && Logic.Under(pr.Item2, item.PackageRoot)) {
+                    match = true;
+                } else if (!string.IsNullOrEmpty(item.TargetPath) && Logic.Same(pr.Item2, item.TargetPath)) {
+                    match = true;
+                }
+                if (match) {
+                    item.Running = true;
+                    item.RunningPid = pr.Item1;
+                    break;
+                }
+            }
+        }
+
+        return dedup;
     }
 
     static void WalkTasks(object folder, string folderPath, Folders f, List<StartupItem> outList, int depth) {
@@ -1012,7 +1277,6 @@ public static class Win {
             foreach (object t in (IEnumerable)tasks) {
                 try {
                     bool enabled = (bool)Get(t, "Enabled");
-                    if (!enabled) continue;
                     string name = Get(t, "Name") as string ?? "";
                     string full = Get(t, "Path") as string ?? (folderPath + name);
                     if (string.Equals(name, TaskName, StringComparison.OrdinalIgnoreCase) && string.Equals(folderPath, @"\", StringComparison.Ordinal)) {
@@ -1038,7 +1302,12 @@ public static class Win {
                             Command = fullCmd,
                             Path = expandedExe,
                             TargetPath = expandedExe,
-                            Where = "Scheduled task (" + folderPath.TrimEnd('\\') + (folderPath == @"\" ? @"\" : "") + ")"
+                            Where = "Scheduled task (" + folderPath.TrimEnd('\\') + (folderPath == @"\" ? @"\" : "") + ")",
+                            Kind = "ScheduledTask",
+                            Enabled = enabled,
+                            CanToggle = true,
+                            Hive = "Task",
+                            ValueName = full
                         });
                     }
                 } catch { }
@@ -1051,6 +1320,266 @@ public static class Win {
                 WalkTasks(sub, subPath, f, outList, depth + 1);
             }
         } catch { }
+    }
+
+    static RegistryKey OpenHiveWritable(string hiveLabel) {
+        if (string.Equals(hiveLabel, "HKLM", StringComparison.OrdinalIgnoreCase)) {
+            return RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        }
+        if (!string.IsNullOrEmpty(hiveLabel) && hiveLabel.StartsWith(@"HKU\", StringComparison.OrdinalIgnoreCase)) {
+            string sid = hiveLabel.Substring(4);
+            return Registry.Users.OpenSubKey(sid, true);
+        }
+        return RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Registry64);
+    }
+
+    public static void SetStartupEnabled(StartupItem item, bool enable) {
+        if (item == null || !item.CanToggle) throw new Exception("This startup entry cannot be toggled here.");
+
+        if (item.Kind == "Run" || item.Kind == "StartupFolder") {
+            if (string.IsNullOrEmpty(item.ApprovedSubKey) || string.IsNullOrEmpty(item.ValueName)) {
+                throw new Exception("Missing startup approval metadata for this entry.");
+            }
+            using (RegistryKey root = OpenHiveWritable(item.Hive)) {
+                if (root == null) throw new Exception("Could not open registry hive " + item.Hive + ".");
+                using (RegistryKey k = root.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\" + item.ApprovedSubKey)) {
+                    byte[] data = new byte[12];
+                    if (enable) {
+                        data[0] = 0x02;
+                    } else {
+                        data[0] = 0x03;
+                        byte[] ft = BitConverter.GetBytes(DateTime.UtcNow.ToFileTimeUtc());
+                        Array.Copy(ft, 0, data, 4, 8);
+                    }
+                    k.SetValue(item.ValueName, data, RegistryValueKind.Binary);
+                }
+            }
+            return;
+        }
+
+        if (item.Kind == "StoreApp") {
+            using (RegistryKey root = OpenHiveWritable(item.Hive)) {
+                if (root == null) throw new Exception("Could not open registry hive " + item.Hive + ".");
+                string sub = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\" + item.ValueName;
+                using (RegistryKey k = root.OpenSubKey(sub, true)) {
+                    if (k == null) throw new Exception("Microsoft Store startup task key was not found.");
+                    k.SetValue("State", enable ? 2 : 1, RegistryValueKind.DWord);
+                    if (enable) k.SetValue("UserEnabledStartupOnce", 1, RegistryValueKind.DWord);
+                }
+            }
+            return;
+        }
+
+        if (item.Kind == "ScheduledTask") {
+            string flag = enable ? "/enable" : "/disable";
+            int rc = Run(Sys("schtasks.exe"), "/change /tn \"" + item.ValueName + "\" " + flag);
+            if (rc != 0) throw new Exception("Windows refused to " + (enable ? "enable" : "disable") + " the scheduled task (exit " + rc + ").");
+            return;
+        }
+
+        throw new Exception("Unsupported startup item type: " + item.Kind);
+    }
+
+    public static int StopStartupApp(StartupItem item) {
+        if (item == null) return 0;
+        int ownPid = Process.GetCurrentProcess().Id;
+        Folders f = Folders();
+        int stopped = 0;
+        foreach (Process p in Process.GetProcesses()) {
+            using (p) {
+                try {
+                    if (p.Id <= 4 || p.Id == ownPid) continue;
+                    string path = ProgramPath(p.Id);
+                    if (string.IsNullOrEmpty(path)) continue;
+                    if (Logic.IsCritical(path, f) || Logic.IsDefender(path, f)) continue;
+                    bool match = (item.Kind == "StoreApp" && !string.IsNullOrEmpty(item.PackageRoot) && Logic.Under(path, item.PackageRoot))
+                        || (!string.IsNullOrEmpty(item.TargetPath) && Logic.Same(path, item.TargetPath));
+                    if (match) {
+                        Kill(p.Id, path);
+                        stopped++;
+                    }
+                } catch { }
+            }
+        }
+        return stopped;
+    }
+
+    public static void StartStartupApp(StartupItem item) {
+        if (item == null) throw new Exception("No startup item selected.");
+        if (item.Kind == "ScheduledTask") {
+            int rc = Run(Sys("schtasks.exe"), "/run /tn \"" + item.ValueName + "\"");
+            if (rc != 0) throw new Exception("Could not start scheduled task (exit " + rc + ").");
+            return;
+        }
+        if (item.Kind == "StoreApp") {
+            string target = item.TargetPath;
+            if (!string.IsNullOrEmpty(target) && File.Exists(target)) {
+                OpenUrlSafe(target);
+                return;
+            }
+            string exe = FindPrimaryExeInPackage(item.PackageRoot);
+            if (!string.IsNullOrEmpty(exe)) {
+                OpenUrlSafe(exe);
+                return;
+            }
+            throw new Exception("Could not find a direct launcher for this Microsoft Store app.");
+        }
+        if (!string.IsNullOrEmpty(item.Path) && item.Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(item.Path)) {
+            OpenUrlSafe(item.Path);
+            return;
+        }
+        string targetPath = string.IsNullOrEmpty(item.TargetPath) ? item.Path : item.TargetPath;
+        if (string.IsNullOrEmpty(targetPath) || !File.Exists(targetPath)) {
+            throw new Exception("Program file was not found: " + targetPath);
+        }
+        // Launch non-elevated via explorer.exe when there are no extra arguments
+        string expandedCmd = Environment.ExpandEnvironmentVariables(item.Command ?? "").Trim();
+        string prog = Logic.ProgramFromCommand(expandedCmd);
+        string rest = "";
+        if (!string.IsNullOrEmpty(expandedCmd) && !string.IsNullOrEmpty(prog) && expandedCmd.Length > prog.Length) {
+            rest = expandedCmd.TrimStart('"');
+            if (rest.StartsWith(prog, StringComparison.OrdinalIgnoreCase)) rest = rest.Substring(prog.Length).TrimStart('"', ' ');
+            else rest = "";
+        }
+        if (!string.IsNullOrEmpty(rest)) {
+            var psi = new ProcessStartInfo(targetPath, rest);
+            psi.UseShellExecute = false;
+            psi.WorkingDirectory = Path.GetDirectoryName(targetPath);
+            Process.Start(psi);
+        } else {
+            OpenUrlSafe(targetPath);
+        }
+    }
+
+    // ---- GitHub Auto-Updater ----
+    public static ReleaseInfo CheckLatestRelease(string currentVer) {
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        string url = "https://api.github.com/repos/" + GitHubOwner + "/" + GitHubRepo + "/releases/latest";
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "GET";
+        req.UserAgent = "DecoyGuard/" + (currentVer ?? "3.1.0.0");
+        req.Accept = "application/vnd.github+json";
+        req.Timeout = 15000;
+        req.ReadWriteTimeout = 15000;
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        using (Stream s = resp.GetResponseStream())
+        using (var sr = new StreamReader(s, Encoding.UTF8)) {
+            string json = sr.ReadToEnd();
+            return Logic.ParseGitHubRelease(json, currentVer, GitHubOwner, GitHubRepo);
+        }
+    }
+
+    public static string DownloadAndApplyUpdate(ReleaseInfo rel, string stateDir, Action<int> onProgress) {
+        if (rel == null || !Logic.IsTrustedDownloadUrl(rel.DownloadUrl, GitHubOwner, GitHubRepo)) {
+            throw new Exception("Update download URL is missing or not from GitHub.");
+        }
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        string staged = Path.Combine(stateDir, "update-staging.exe");
+        if (File.Exists(staged)) { try { File.Delete(staged); } catch { } }
+
+        var req = (HttpWebRequest)WebRequest.Create(rel.DownloadUrl);
+        req.Method = "GET";
+        req.AllowAutoRedirect = true;
+        req.UserAgent = "DecoyGuard/" + VersionOf(Me);
+        req.Timeout = 30000;
+        req.ReadWriteTimeout = 30000;
+
+        using (var resp = (HttpWebResponse)req.GetResponse()) {
+            if (!Logic.IsTrustedDownloadUrl(resp.ResponseUri.AbsoluteUri, GitHubOwner, GitHubRepo)) {
+                throw new Exception("Update redirect pointed to an untrusted host: " + resp.ResponseUri.Host);
+            }
+            long total = resp.ContentLength;
+            long received = 0;
+            int lastPct = -1;
+            using (Stream input = resp.GetResponseStream())
+            using (var output = new FileStream(staged, FileMode.Create, FileAccess.Write, FileShare.None)) {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = input.Read(buf, 0, buf.Length)) > 0) {
+                    output.Write(buf, 0, read);
+                    received += read;
+                    if (total > 0 && onProgress != null) {
+                        int pct = (int)Math.Min(100, (received * 100) / total);
+                        if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                    }
+                }
+            }
+        }
+
+        try {
+            var fi = new FileInfo(staged);
+            if (!fi.Exists || fi.Length < 32768) throw new Exception("Downloaded update file is incomplete.");
+            using (var fs = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z') {
+                    throw new Exception("Downloaded update is not a valid Windows executable.");
+                }
+            }
+
+            if (!string.IsNullOrEmpty(rel.ExpectedSha256)) {
+                string actual = Sha256(staged);
+                if (!string.Equals(actual, rel.ExpectedSha256, StringComparison.OrdinalIgnoreCase)) {
+                    throw new Exception("Download integrity check failed (SHA-256 mismatch).");
+                }
+            }
+
+            string newVer = VersionOf(staged);
+            if (!Logic.IsNewerVersion(VersionOf(Me), newVer)) {
+                throw new Exception("Downloaded binary (v" + newVer + ") is not newer than the running version.");
+            }
+
+            string target = Me;
+            string old = target + ".old";
+            if (File.Exists(old)) { try { File.Delete(old); } catch { } }
+            File.Move(target, old);
+            try {
+                File.Copy(staged, target, true);
+            } catch {
+                try { File.Move(old, target); } catch { }
+                throw;
+            }
+
+            if (File.Exists(InstalledExe) && !Logic.Same(InstalledExe, target)) {
+                string instOld = InstalledExe + ".old";
+                if (File.Exists(instOld)) { try { File.Delete(instOld); } catch { } }
+                try {
+                    File.Move(InstalledExe, instOld);
+                    File.Copy(staged, InstalledExe, true);
+                } catch {
+                    try { if (!File.Exists(InstalledExe) && File.Exists(instOld)) File.Move(instOld, InstalledExe); } catch { }
+                }
+            }
+
+            if (File.Exists(InstalledExe)) {
+                try {
+                    using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                    using (var k = b.OpenSubKey(UninstallKey, true)) {
+                        if (k != null) {
+                            k.SetValue("DisplayVersion", VersionOf(InstalledExe));
+                            k.SetValue("EstimatedSize", (int)(new FileInfo(InstalledExe).Length / 1024));
+                        }
+                    }
+                } catch { }
+            }
+
+            return old;
+        } finally {
+            try { if (File.Exists(staged)) File.Delete(staged); } catch { }
+        }
+    }
+
+    public static void CleanupOldUpdateFiles(string stateDir, string extraOldPath) {
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(extraOldPath)) candidates.Add(extraOldPath);
+        candidates.Add(Me + ".old");
+        if (File.Exists(InstalledExe)) candidates.Add(InstalledExe + ".old");
+        if (!string.IsNullOrEmpty(stateDir)) candidates.Add(Path.Combine(stateDir, "update-staging.exe"));
+        foreach (string p in candidates.Distinct(StringComparer.OrdinalIgnoreCase)) {
+            if (!File.Exists(p)) continue;
+            for (int i = 0; i < 10; i++) {
+                try { File.Delete(p); break; }
+                catch { Thread.Sleep(200); }
+            }
+        }
     }
 
     public static bool AutoStartOn() {

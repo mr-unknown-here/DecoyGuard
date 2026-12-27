@@ -52,6 +52,8 @@ public class Engine {
     List<BrowserWatch> browserFiles = new List<BrowserWatch>();
     DateTime lastRepair = DateTime.MinValue;
     bool fwWasOff, avWasOff, avTamperAlerted;
+    DateTime lastUpdateCheck = DateTime.MinValue;
+    string lastNotifiedUpdateTag = "";
     const long MaxLogBytes = 5 * 1024 * 1024;
     const int CurrentSchema = 3;
 
@@ -69,6 +71,7 @@ public class Engine {
     public volatile bool KeepOn;
     public volatile bool BlockInbound;
     public volatile bool AutoStart;
+    public volatile bool AutoCheckUpdates = true;
 
     // Live status
     public volatile DefenderInfo Av = new DefenderInfo();
@@ -77,6 +80,8 @@ public class Engine {
     public volatile bool Ready;
     public volatile bool AuditHealthy = true;
     public volatile int OpenPorts;
+    public volatile ReleaseInfo AvailableUpdate;
+    public volatile string UpdateStatus = "";
 
     public string StateDir { get { return dir; } }
     public string LogFile { get { return logFile; } }
@@ -141,6 +146,7 @@ public class Engine {
             StopMode = s("stop") == "1";
             KeepOn = s("keep") == "1";
             BlockInbound = s("inbound") == "1";
+            AutoCheckUpdates = s("updates") != "0";
             inboundBefore = s("inboundBefore");
         }
     }
@@ -157,6 +163,7 @@ public class Engine {
                 "stop=" + b(StopMode),
                 "keep=" + b(KeepOn),
                 "inbound=" + b(BlockInbound),
+                "updates=" + b(AutoCheckUpdates),
                 "inboundBefore=" + CleanTab(inboundBefore),
                 "decoys=" + l(decoys),
                 "customDecoys=" + l(customDecoys),
@@ -320,6 +327,10 @@ public class Engine {
 
             if (GuardOn) {
                 CheckAndRepairDrift();
+            }
+
+            if (AutoCheckUpdates && (DateTime.Now - lastUpdateCheck).TotalHours >= 6) {
+                try { CheckForUpdates(false); } catch { }
             }
         }
 
@@ -826,6 +837,73 @@ public class Engine {
         string target = cur[0];
         Process.Start(new ProcessStartInfo(Win.Me, "--test-read \"" + target + "\"") { UseShellExecute = false, CreateNoWindow = true });
         Log("Info", "", "Self-test started: a benign test process is reading '" + Path.GetFileName(target) + "'.");
+    }
+
+    // ---- GitHub Auto-Updater ----
+    public ReleaseInfo CheckForUpdates(bool manual) {
+        lastUpdateCheck = DateTime.Now;
+        ReleaseInfo rel = null;
+        try {
+            rel = Win.CheckLatestRelease(Win.VersionOf(Win.Me));
+        } catch (Exception x) {
+            if (manual) {
+                UpdateStatus = "Update check failed: " + x.Message;
+                Notify();
+                throw;
+            }
+            return null;
+        }
+
+        if (rel != null && rel.IsNewer) {
+            AvailableUpdate = rel;
+            UpdateStatus = "Update available: " + rel.Tag;
+            if (!string.Equals(lastNotifiedUpdateTag, rel.Tag, StringComparison.OrdinalIgnoreCase)) {
+                lastNotifiedUpdateTag = rel.Tag;
+                Log("Info", "", "Update available on GitHub: DecoyGuard " + rel.Tag + " (current v" + Win.VersionOf(Win.Me) + ").");
+            }
+        } else {
+            AvailableUpdate = null;
+            UpdateStatus = "Up to date (v" + Win.VersionOf(Win.Me) + ")";
+        }
+        Notify();
+        return rel;
+    }
+
+    public void SetAutoCheckUpdates(bool on) {
+        AutoCheckUpdates = on;
+        Save();
+        Log("Info", "", on ? "Automatic GitHub update checks enabled." : "Automatic GitHub update checks disabled.");
+        if (on) {
+            lastUpdateCheck = DateTime.MinValue;
+            Notify();
+        }
+    }
+
+    public string ApplyAvailableUpdate(Action<int> onProgress) {
+        ReleaseInfo rel = AvailableUpdate;
+        if (rel == null || !rel.IsNewer) throw new Exception("No update is currently available.");
+        string oldPath = Win.DownloadAndApplyUpdate(rel, dir, onProgress);
+        Log("Info", "", "Downloaded and installed DecoyGuard " + rel.Tag + ". Restarting...");
+        return oldPath;
+    }
+
+    // ---- Startup Control ----
+    public void SetStartupEnabled(StartupItem item, bool enable) {
+        Win.SetStartupEnabled(item, enable);
+        Log("Info", item.TargetPath != "" ? item.TargetPath : item.Path,
+            (enable ? "Enabled" : "Disabled") + " startup entry '" + item.Name + "' (" + item.Where + ").");
+    }
+
+    public int StopStartupApp(StartupItem item) {
+        int n = Win.StopStartupApp(item);
+        Log("Info", item.TargetPath != "" ? item.TargetPath : item.Path,
+            n > 0 ? ("Stopped " + n + " running process(es) for '" + item.Name + "'.") : ("No running process found for '" + item.Name + "'."));
+        return n;
+    }
+
+    public void StartStartupApp(StartupItem item) {
+        Win.StartStartupApp(item);
+        Log("Info", item.TargetPath != "" ? item.TargetPath : item.Path, "Started '" + item.Name + "'.");
     }
 }
 }

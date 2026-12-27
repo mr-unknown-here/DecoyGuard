@@ -1,8 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml;
 
 namespace DecoyGuard {
@@ -48,8 +53,45 @@ public class StartupItem {
     public string Path = "";
     public string TargetPath = "";
     public string Where = "";
-    public string Key { get { return Where + "|" + Name + "|" + Command; } }
+    public string Kind = "";
+    public bool Enabled = true;
+    public bool CanToggle = true;
+    public bool Running = false;
+    public int RunningPid = 0;
+    public string Hive = "";
+    public string ApprovedSubKey = "";
+    public string ValueName = "";
+    public string PackageRoot = "";
+    public string Key { get { return Kind + "|" + Hive + "|" + Where + "|" + Name + "|" + ValueName; } }
 }
+
+public class ReleaseInfo {
+    public string Tag = "";
+    public string Version = "";
+    public string HtmlUrl = "";
+    public string DownloadUrl = "";
+    public string ExpectedSha256 = "";
+    public string Notes = "";
+    public bool IsNewer;
+}
+
+#pragma warning disable 0649
+[DataContract]
+class GhAssetDto {
+    [DataMember(Name = "name")] public string Name;
+    [DataMember(Name = "browser_download_url")] public string BrowserDownloadUrl;
+}
+
+[DataContract]
+class GhReleaseDto {
+    [DataMember(Name = "tag_name")] public string TagName;
+    [DataMember(Name = "html_url")] public string HtmlUrl;
+    [DataMember(Name = "body")] public string Body;
+    [DataMember(Name = "draft")] public bool Draft;
+    [DataMember(Name = "prerelease")] public bool Prerelease;
+    [DataMember(Name = "assets")] public GhAssetDto[] Assets;
+}
+#pragma warning restore 0649
 
 public class Folders {
     public string Windows = "";
@@ -473,6 +515,127 @@ public static class Logic {
             return "Unsigned - check it";
         }
         return "Unsigned";
+    }
+
+    // ---- Startup state helpers ----
+    public static bool IsStartupApprovedEnabled(byte[] data) {
+        if (data == null || data.Length == 0) return true;
+        return (data[0] & 1) == 0;
+    }
+
+    public static bool IsStoreStartupEnabled(int state) {
+        return state == 2 || state == 4;
+    }
+
+    public static string FriendlyStoreName(string packageFamilyName, string registryDisplayName) {
+        if (!string.IsNullOrEmpty(registryDisplayName)) {
+            string trimmed = registryDisplayName.Trim();
+            if (trimmed.Length > 0 && !trimmed.StartsWith("@{", StringComparison.Ordinal)) return trimmed;
+        }
+        if (string.IsNullOrEmpty(packageFamilyName)) return "Store app";
+        string stem = packageFamilyName.Trim();
+        int us = stem.LastIndexOf('_');
+        if (us > 0) stem = stem.Substring(0, us);
+        int dot = stem.IndexOf('.');
+        if (dot >= 0 && dot + 1 < stem.Length) {
+            string after = stem.Substring(dot + 1);
+            if (after.Length > 0) return after;
+        }
+        return stem;
+    }
+
+    // ---- GitHub release updater helpers ----
+    public static Version NormalizeVersion(string raw) {
+        if (string.IsNullOrEmpty(raw)) return null;
+        string s = raw.Trim();
+        if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
+        int dash = s.IndexOf('-');
+        if (dash >= 0) s = s.Substring(0, dash);
+        int plus = s.IndexOf('+');
+        if (plus >= 0) s = s.Substring(0, plus);
+        string[] parts = s.Split('.');
+        if (parts.Length < 2 || parts.Length > 4) return null;
+        int[] nums = new int[4];
+        for (int i = 0; i < parts.Length; i++) {
+            int n;
+            if (!int.TryParse(parts[i].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out n)) return null;
+            nums[i] = n;
+        }
+        return new Version(nums[0], nums[1], nums[2], nums[3]);
+    }
+
+    public static bool IsNewerVersion(string currentVer, string remoteTag) {
+        Version cur = NormalizeVersion(currentVer);
+        Version rem = NormalizeVersion(remoteTag);
+        if (rem == null) return false;
+        if (cur == null) return true;
+        return rem > cur;
+    }
+
+    public static bool IsTrustedDownloadUrl(string url, string owner, string repo) {
+        if (string.IsNullOrEmpty(url)) return false;
+        Uri u;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+        if (!string.Equals(u.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        string host = u.Host.ToLowerInvariant();
+        if (host == "github.com") {
+            string prefix = "/" + (owner ?? "").ToLowerInvariant() + "/" + (repo ?? "").ToLowerInvariant() + "/releases/download/";
+            return u.AbsolutePath.ToLowerInvariant().StartsWith(prefix, StringComparison.Ordinal);
+        }
+        return host == "objects.githubusercontent.com" || host.EndsWith(".githubusercontent.com", StringComparison.Ordinal);
+    }
+
+    public static string ExtractSha256ForAsset(string releaseBody, string assetName) {
+        if (string.IsNullOrEmpty(releaseBody) || string.IsNullOrEmpty(assetName)) return "";
+        string[] lines = releaseBody.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        Regex rx = new Regex(@"\b([0-9a-fA-F]{64})\b");
+        for (int i = 0; i < lines.Length; i++) {
+            string line = lines[i];
+            if (line.IndexOf(assetName, StringComparison.OrdinalIgnoreCase) < 0) continue;
+            Match m = rx.Match(line);
+            if (m.Success) return m.Groups[1].Value.ToLowerInvariant();
+        }
+        return "";
+    }
+
+    public static ReleaseInfo ParseGitHubRelease(string json, string currentVer, string owner, string repo) {
+        if (string.IsNullOrEmpty(json)) return null;
+        try {
+            GhReleaseDto dto;
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            using (var ms = new MemoryStream(bytes)) {
+                var ser = new DataContractJsonSerializer(typeof(GhReleaseDto));
+                dto = ser.ReadObject(ms) as GhReleaseDto;
+            }
+            if (dto == null || dto.Draft || dto.Prerelease) return null;
+            Version v = NormalizeVersion(dto.TagName);
+            if (v == null) return null;
+
+            string downloadUrl = "";
+            if (dto.Assets != null) {
+                for (int i = 0; i < dto.Assets.Length; i++) {
+                    GhAssetDto a = dto.Assets[i];
+                    if (a != null && string.Equals(a.Name, "DecoyGuard.exe", StringComparison.OrdinalIgnoreCase)) {
+                        downloadUrl = a.BrowserDownloadUrl ?? "";
+                        break;
+                    }
+                }
+            }
+            if (!IsTrustedDownloadUrl(downloadUrl, owner, repo)) return null;
+
+            string body = dto.Body ?? "";
+            return new ReleaseInfo {
+                Tag = dto.TagName ?? "",
+                Version = v.ToString(3),
+                HtmlUrl = dto.HtmlUrl ?? "",
+                DownloadUrl = downloadUrl,
+                ExpectedSha256 = ExtractSha256ForAsset(body, "DecoyGuard.exe"),
+                Notes = body,
+                IsNewer = IsNewerVersion(currentVer, dto.TagName)
+            };
+        } catch {
+            return null;
+        }
     }
 }
 }
