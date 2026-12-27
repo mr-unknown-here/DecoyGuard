@@ -16,6 +16,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -655,6 +656,263 @@ public static class Win {
         return rows;
     }
 
+    // Zero-lag network polling: never calls Process.GetProcesses() and caches PID -> (Name, Path).
+    public static List<NetRow> NetworkFast(Dictionary<int, Tuple<string, string>> pidCache) {
+        var rows = new List<NetRow>();
+        int[] fams = { 2, 23 };
+        foreach (int fam in fams) {
+            bool v4 = fam == 2;
+            byte[] t = Table(true, fam);
+            int n = BitConverter.ToInt32(t, 0);
+            int w = v4 ? 24 : 56;
+            for (int i = 0, o = 4; i < n && o + w <= t.Length; i++, o += w) {
+                int st = BitConverter.ToInt32(t, v4 ? o : o + 48);
+                if (st != 2 && st != 5 && st != 3) continue;
+                rows.Add(new NetRow {
+                    Proto = "TCP",
+                    State = st == 2 ? "Listening" : st == 5 ? "Connected" : "Connecting",
+                    Local = v4 ? Ip(t, o + 4, 4) : Ip(t, o, 16),
+                    LocalPort = Port(t, v4 ? o + 8 : o + 20),
+                    Remote = st == 2 ? "" : v4 ? Ip(t, o + 12, 4) : Ip(t, o + 24, 16),
+                    RemotePort = st == 2 ? 0 : Port(t, v4 ? o + 16 : o + 44),
+                    Pid = BitConverter.ToInt32(t, v4 ? o + 20 : o + 52)
+                });
+            }
+            t = Table(false, fam);
+            n = BitConverter.ToInt32(t, 0);
+            w = v4 ? 12 : 28;
+            for (int i = 0, o = 4; i < n && o + w <= t.Length; i++, o += w) {
+                rows.Add(new NetRow {
+                    Proto = "UDP",
+                    State = "Listening",
+                    Local = v4 ? Ip(t, o, 4) : Ip(t, o, 16),
+                    LocalPort = Port(t, v4 ? o + 4 : o + 20),
+                    Remote = "",
+                    Pid = BitConverter.ToInt32(t, v4 ? o + 8 : o + 24)
+                });
+            }
+        }
+        if (pidCache == null) pidCache = new Dictionary<int, Tuple<string, string>>();
+        if (pidCache.Count > 512) pidCache.Clear();
+
+        foreach (NetRow r in rows) {
+            Tuple<string, string> cached;
+            if (!pidCache.TryGetValue(r.Pid, out cached)) {
+                string path = ProgramPath(r.Pid);
+                string nm = r.Pid == 4 ? "Windows (System)" : (string.IsNullOrEmpty(path) ? ("PID " + r.Pid) : Path.GetFileNameWithoutExtension(path));
+                cached = Tuple.Create(nm, path);
+                pidCache[r.Pid] = cached;
+            }
+            r.Name = cached.Item1;
+            r.Path = cached.Item2;
+        }
+        return rows;
+    }
+
+    // ---- 100% Local Windows DNS Cache (ZERO network traffic) ----
+    const uint DNS_QUERY_NO_WIRE_QUERY = 0x00000010;
+
+    [DllImport("dnsapi.dll", EntryPoint = "DnsGetCacheDataTable")]
+    static extern int DnsGetCacheDataTable(out IntPtr ppEntry);
+
+    [DllImport("dnsapi.dll", EntryPoint = "DnsQuery_W", CharSet = CharSet.Unicode)]
+    static extern int DnsQuery_W(string pszName, ushort wType, uint options, IntPtr pExtra, out IntPtr ppQueryResults, IntPtr pReserved);
+
+    [DllImport("dnsapi.dll", EntryPoint = "DnsRecordListFree")]
+    static extern void DnsRecordListFree(IntPtr pRecordList, int freeType);
+
+    public static Dictionary<string, string> GetLocalDnsMap() {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var queries = new List<Tuple<string, ushort>>();
+        IntPtr head = IntPtr.Zero;
+        try {
+            if (DnsGetCacheDataTable(out head) == 0 || head == IntPtr.Zero) return map;
+            IntPtr cur = head;
+            int guard = 0;
+            while (cur != IntPtr.Zero && guard < 250) {
+                guard++;
+                IntPtr next = Marshal.ReadIntPtr(cur, 0);
+                IntPtr namePtr = Marshal.ReadIntPtr(cur, IntPtr.Size);
+                ushort wType = (ushort)Marshal.ReadInt16(cur, IntPtr.Size * 2);
+                string host = namePtr != IntPtr.Zero ? Marshal.PtrToStringUni(namePtr) : null;
+                if (!string.IsNullOrEmpty(host) && (wType == 1 || wType == 28)) {
+                    queries.Add(Tuple.Create(host, wType));
+                }
+                cur = next;
+            }
+        } catch {
+            return map;
+        }
+
+        int dataOffset = IntPtr.Size * 2 + 16;
+        for (int i = 0; i < queries.Count; i++) {
+            string host = queries[i].Item1;
+            ushort wType = queries[i].Item2;
+            IntPtr pRec = IntPtr.Zero;
+            try {
+                if (DnsQuery_W(host, wType, DNS_QUERY_NO_WIRE_QUERY, IntPtr.Zero, out pRec, IntPtr.Zero) != 0 || pRec == IntPtr.Zero) continue;
+                IntPtr r = pRec;
+                int inner = 0;
+                while (r != IntPtr.Zero && inner < 32) {
+                    inner++;
+                    IntPtr next = Marshal.ReadIntPtr(r, 0);
+                    ushort rt = (ushort)Marshal.ReadInt16(r, IntPtr.Size * 2);
+                    if (rt == 1) {
+                        byte[] ip4 = new byte[4];
+                        Marshal.Copy(IntPtr.Add(r, dataOffset), ip4, 0, 4);
+                        string ip = new IPAddress(ip4).ToString();
+                        if (!map.ContainsKey(ip)) map[ip] = host;
+                    } else if (rt == 28) {
+                        byte[] ip6 = new byte[16];
+                        Marshal.Copy(IntPtr.Add(r, dataOffset), ip6, 0, 16);
+                        string ip = new IPAddress(ip6).ToString();
+                        if (!map.ContainsKey(ip)) map[ip] = host;
+                    }
+                    r = next;
+                }
+            } catch { }
+            finally {
+                if (pRec != IntPtr.Zero) {
+                    try { DnsRecordListFree(pRec, 1); } catch { }
+                }
+            }
+        }
+        return map;
+    }
+
+    // ---- Defender Exclusions ----
+    public static List<ExclusionItem> GetDefenderExclusions() {
+        var list = new List<ExclusionItem>();
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\Microsoft\Windows\Defender", "SELECT ExclusionPath, ExclusionExtension, ExclusionProcess FROM MSFT_MpPreference")) {
+                AddExclusions(list, "Path", o["ExclusionPath"] as string[]);
+                AddExclusions(list, "Extension", o["ExclusionExtension"] as string[]);
+                AddExclusions(list, "Process", o["ExclusionProcess"] as string[]);
+            }
+        } catch { }
+        return list.OrderByDescending(x => x.Broad).ThenBy(x => x.Kind).ThenBy(x => x.Value, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    static void AddExclusions(List<ExclusionItem> list, string kind, string[] vals) {
+        if (vals == null) return;
+        for (int i = 0; i < vals.Length; i++) {
+            string v = vals[i];
+            if (string.IsNullOrEmpty(v)) continue;
+            list.Add(new ExclusionItem { Kind = kind, Value = v.Trim(), Broad = Logic.IsBroadExclusion(kind, v) });
+        }
+    }
+
+    // ---- hosts file monitor ----
+    public static string HostsFilePath { get { return Path.Combine(Folders().Windows, @"System32\drivers\etc\hosts"); } }
+
+    public static string GetHostsStamp() {
+        try {
+            string p = HostsFilePath;
+            if (!File.Exists(p)) return "missing";
+            var fi = new FileInfo(p);
+            return fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+        } catch {
+            return "";
+        }
+    }
+
+    public static List<HostEntry> ReadHostsEntries() {
+        try {
+            string p = HostsFilePath;
+            if (!File.Exists(p)) return new List<HostEntry>();
+            using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8)) {
+                return Logic.ParseHostsFile(sr.ReadToEnd());
+            }
+        } catch {
+            return new List<HostEntry>();
+        }
+    }
+
+    // ---- On-demand Browser Extension Auditor ----
+    static string ResolveExtensionMsgName(string verDir, string rawName) {
+        if (string.IsNullOrEmpty(rawName) || !rawName.StartsWith("__MSG_", StringComparison.OrdinalIgnoreCase)) return "";
+        string key = rawName.Substring(6).TrimEnd('_').Trim();
+        if (key.Length == 0) return "";
+        string[] locales = { @"_locales\en\messages.json", @"_locales\en_US\messages.json", @"_locales\en_GB\messages.json" };
+        for (int i = 0; i < locales.Length; i++) {
+            string path = Path.Combine(verDir, locales[i]);
+            if (!File.Exists(path)) continue;
+            try {
+                string txt = File.ReadAllText(path, Encoding.UTF8);
+                var rx = new Regex("\"" + Regex.Escape(key) + "\"\\s*:\\s*\\{[^}]*?\"message\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                Match m = rx.Match(txt);
+                if (m.Success) return m.Groups[1].Value;
+            } catch { }
+        }
+        return "";
+    }
+
+    public static List<BrowserExtension> ScanBrowserExtensions() {
+        var found = new List<BrowserExtension>();
+        var defs = new[] {
+            new[] { "Chrome", @"AppData\Local\Google\Chrome\User Data" },
+            new[] { "Edge", @"AppData\Local\Microsoft\Edge\User Data" },
+            new[] { "Brave", @"AppData\Local\BraveSoftware\Brave-Browser\User Data" },
+            new[] { "Vivaldi", @"AppData\Local\Vivaldi\User Data" },
+            new[] { "Opera", @"AppData\Roaming\Opera Software\Opera Stable" },
+            new[] { "Opera GX", @"AppData\Roaming\Opera Software\Opera GX Stable" }
+        };
+
+        foreach (string userRoot in GetInteractiveUserProfiles()) {
+            foreach (string[] def in defs) {
+                string browser = def[0];
+                string root = Path.Combine(userRoot, def[1]);
+                if (!Directory.Exists(root)) continue;
+
+                var profileDirs = new List<string>();
+                if (Directory.Exists(Path.Combine(root, "Extensions"))) profileDirs.Add(root);
+                try {
+                    foreach (string sub in Directory.GetDirectories(root)) {
+                        string nm = Path.GetFileName(sub) ?? "";
+                        if ((nm == "Default" || nm.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase))
+                            && Directory.Exists(Path.Combine(sub, "Extensions"))) {
+                            profileDirs.Add(sub);
+                        }
+                    }
+                } catch { }
+
+                foreach (string profDir in profileDirs) {
+                    string profName = Logic.Same(profDir, root) ? "Default" : (Path.GetFileName(profDir) ?? "Default");
+                    string extRoot = Path.Combine(profDir, "Extensions");
+                    string[] extIds;
+                    try { extIds = Directory.GetDirectories(extRoot); } catch { continue; }
+                    foreach (string idDir in extIds) {
+                        string id = Path.GetFileName(idDir) ?? "";
+                        if (id == "Temp" || id.Length == 0) continue;
+                        string[] vers;
+                        try { vers = Directory.GetDirectories(idDir); } catch { continue; }
+                        if (vers.Length == 0) continue;
+                        string newest = vers.OrderByDescending(v => Path.GetFileName(v), StringComparer.OrdinalIgnoreCase).First();
+                        string manifestPath = Path.Combine(newest, "manifest.json");
+                        if (!File.Exists(manifestPath)) continue;
+                        try {
+                            string json = File.ReadAllText(manifestPath, Encoding.UTF8);
+                            bool verified = File.Exists(Path.Combine(newest, @"_metadata\verified_contents.json"));
+                            string resolved = "";
+                            if (json.IndexOf("__MSG_", StringComparison.OrdinalIgnoreCase) >= 0) {
+                                var m = Regex.Match(json, "\"name\"\\s*:\\s*\"(__MSG_[^\"]+)\"", RegexOptions.IgnoreCase);
+                                if (m.Success) resolved = ResolveExtensionMsgName(newest, m.Groups[1].Value);
+                            }
+                            BrowserExtension ext = Logic.ParseExtensionManifest(json, browser, profName, id, newest, resolved, verified);
+                            if (ext != null) found.Add(ext);
+                        } catch { }
+                    }
+                }
+            }
+        }
+
+        return found
+            .OrderBy(x => x.Risk == "High" ? 0 : (x.Risk == "Medium" ? 1 : 2))
+            .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     // ---- Firewall ----
     static object Com(string id) { return Activator.CreateInstance(Type.GetTypeFromProgID(id, true)); }
     static object Get(object o, string p, params object[] a) { return o.GetType().InvokeMember(p, BindingFlags.GetProperty, null, o, a); }
@@ -1118,6 +1376,44 @@ public static class Win {
                 }
             }
         } catch { }
+    }
+
+    // Zero-lag background persistence baseline: zero Process.GetProcesses(), zero Schedule.Service COM walk, zero WindowsApps exe scans.
+    public static List<StartupItem> StartupQuick() {
+        var l = new List<StartupItem>();
+        RegistryView[] views = { RegistryView.Registry64, RegistryView.Registry32 };
+        foreach (RegistryView view in views) {
+            bool is32 = (view == RegistryView.Registry32);
+            try {
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view)) {
+                    EnumerateRunKeys(b, "HKLM", "Machine registry", view, is32, l);
+                }
+            } catch { }
+            try {
+                using (var b = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view)) {
+                    EnumerateRunKeys(b, "HKCU", "User registry", view, is32, l);
+                }
+            } catch { }
+        }
+        try {
+            string uDir = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (Directory.Exists(uDir)) {
+                foreach (string x in Directory.GetFiles(uDir)) {
+                    if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    string fn = Path.GetFileName(x);
+                    l.Add(new StartupItem { Name = fn, Command = x, Path = x, TargetPath = x, Where = "User Startup folder", Kind = "StartupFolder", Hive = "HKCU", ValueName = fn });
+                }
+            }
+            string cDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup);
+            if (Directory.Exists(cDir)) {
+                foreach (string x in Directory.GetFiles(cDir)) {
+                    if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    string fn = Path.GetFileName(x);
+                    l.Add(new StartupItem { Name = fn, Command = x, Path = x, TargetPath = x, Where = "All-users Startup folder", Kind = "StartupFolder", Hive = "HKLM", ValueName = fn });
+                }
+            }
+        } catch { }
+        return l;
     }
 
     public static List<StartupItem> Startup() {

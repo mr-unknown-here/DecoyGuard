@@ -91,7 +91,56 @@ class GhReleaseDto {
     [DataMember(Name = "prerelease")] public bool Prerelease;
     [DataMember(Name = "assets")] public GhAssetDto[] Assets;
 }
+
+[DataContract]
+class ExtManifestDto {
+    [DataMember(Name = "name")] public string Name;
+    [DataMember(Name = "version")] public string Version;
+    [DataMember(Name = "update_url")] public string UpdateUrl;
+    [DataMember(Name = "permissions")] public string[] Permissions;
+    [DataMember(Name = "host_permissions")] public string[] HostPermissions;
+    [DataMember(Name = "optional_permissions")] public string[] OptionalPermissions;
+}
 #pragma warning restore 0649
+
+public class ExclusionItem {
+    public string Kind = "";
+    public string Value = "";
+    public bool Broad;
+    public string Key { get { return Kind + "|" + Value; } }
+}
+
+public class HostEntry {
+    public string Ip = "";
+    public string Host = "";
+    public bool Suspicious;
+    public string Reason = "";
+}
+
+public class BrowserExtension {
+    public string Browser = "";
+    public string Profile = "";
+    public string Id = "";
+    public string Name = "";
+    public string Version = "";
+    public string Risk = "Low";
+    public string Reasons = "";
+    public string FolderPath = "";
+    public bool Sideloaded;
+}
+
+public class ConnRecord {
+    public DateTime FirstSeen;
+    public DateTime LastSeen;
+    public string Proto = "";
+    public string Program = "";
+    public string Path = "";
+    public string Remote = "";
+    public string Domain = "";
+    public int RemotePort;
+    public int Pid;
+    public string Key { get { return Proto + "|" + Path + "|" + Program + "|" + Remote + "|" + RemotePort; } }
+}
 
 public class Folders {
     public string Windows = "";
@@ -632,6 +681,221 @@ public static class Logic {
                 ExpectedSha256 = ExtractSha256ForAsset(body, "DecoyGuard.exe"),
                 Notes = body,
                 IsNewer = IsNewerVersion(currentVer, dto.TagName)
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    // ---- Defender Exclusion rules ----
+    static readonly string[] BroadExtensions = {
+        ".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta", ".scr", "*", "exe", "dll", "ps1", "bat", "cmd", "vbs"
+    };
+
+    static readonly string[] BroadProcesses = {
+        "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+        "rundll32.exe", "regsvr32.exe", "explorer.exe", "svchost.exe", "*"
+    };
+
+    static readonly string[] BroadEnvPaths = {
+        "%temp%", "%tmp%", "%appdata%", "%localappdata%", "%userprofile%", "%programdata%", "%windir%", "%systemroot%"
+    };
+
+    public static bool IsBroadExclusion(string kind, string val) {
+        if (string.IsNullOrEmpty(val)) return false;
+        string v = val.Trim();
+        if (v == "*") return true;
+        string low = v.ToLowerInvariant().Replace('/', '\\');
+
+        if (string.Equals(kind, "Extension", StringComparison.OrdinalIgnoreCase)) {
+            for (int i = 0; i < BroadExtensions.Length; i++) {
+                if (low == BroadExtensions[i]) return true;
+            }
+            return false;
+        }
+
+        if (string.Equals(kind, "Process", StringComparison.OrdinalIgnoreCase)) {
+            string fileOnly = low;
+            int sl = low.LastIndexOf('\\');
+            if (sl >= 0 && sl + 1 < low.Length) fileOnly = low.Substring(sl + 1);
+            for (int i = 0; i < BroadProcesses.Length; i++) {
+                if (fileOnly == BroadProcesses[i]) return true;
+            }
+            return false;
+        }
+
+        // Path exclusion
+        string trimmed = low.TrimEnd('\\');
+        if (trimmed.EndsWith(@"\*", StringComparison.Ordinal)) trimmed = trimmed.Substring(0, trimmed.Length - 2);
+        if (trimmed.Length == 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':') return true; // C:\, D:\, etc.
+        if (trimmed == @"c:\users" || trimmed == @"c:\programdata" || trimmed == @"c:\windows"
+            || trimmed == @"c:\windows\temp" || trimmed == @"c:\windows\system32"
+            || trimmed == @"c:\program files" || trimmed == @"c:\program files (x86)") return true;
+        for (int i = 0; i < BroadEnvPaths.Length; i++) {
+            if (trimmed == BroadEnvPaths[i]) return true;
+        }
+        return false;
+    }
+
+    // ---- hosts file parser ----
+    static readonly string[] SensitiveHostKeywords = {
+        "microsoft", "windowsupdate", "defender", "virustotal", "malwarebytes",
+        "kaspersky", "bitdefender", "avast", "norton", "github", "google",
+        "apple", "paypal", "binance", "coinbase", "chase", "bank"
+    };
+
+    public static List<HostEntry> ParseHostsFile(string content) {
+        var result = new List<HostEntry>();
+        if (string.IsNullOrEmpty(content)) return result;
+
+        string[] lines = content.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < lines.Length; i++) {
+            string line = lines[i];
+            int hash = line.IndexOf('#');
+            if (hash >= 0) line = line.Substring(0, hash);
+            line = line.Trim();
+            if (line.Length == 0) continue;
+
+            string[] parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) continue;
+
+            IPAddress addr;
+            if (!IPAddress.TryParse(parts[0], out addr)) continue;
+
+            bool isLoop = IPAddress.IsLoopback(addr);
+            bool isZero = addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.IPv6Any);
+
+            for (int j = 1; j < parts.Length; j++) {
+                string host = parts[j].Trim();
+                if (host.Length == 0) continue;
+                string low = host.ToLowerInvariant();
+
+                if (isLoop && (low == "localhost" || low == "ip6-localhost" || low == "ip6-loopback")) continue;
+
+                bool suspicious = false;
+                string reason = "";
+                for (int k = 0; k < SensitiveHostKeywords.Length; k++) {
+                    if (low.Contains(SensitiveHostKeywords[k])) {
+                        suspicious = true;
+                        reason = "Overrides sensitive domain";
+                        break;
+                    }
+                }
+                if (!suspicious && !isLoop && !isZero) {
+                    suspicious = true;
+                    reason = "Redirects to non-local IP";
+                }
+
+                result.Add(new HostEntry {
+                    Ip = parts[0],
+                    Host = host,
+                    Suspicious = suspicious,
+                    Reason = reason
+                });
+            }
+        }
+        return result;
+    }
+
+    // ---- Browser extension manifest analyzer ----
+    static readonly string[] BroadHostPatterns = {
+        "<all_urls>", "*://*/*", "http://*/*", "https://*/*", "*://*.com/*"
+    };
+
+    static readonly string[] HighImpactPerms = {
+        "cookies", "webrequest", "webrequestblocking", "nativemessaging", "debugger",
+        "proxy", "clipboardread", "management", "tabs"
+    };
+
+    static readonly string[] TrustedUpdateHosts = {
+        "clients2.google.com", "edge.microsoft.com", "autoupdate.geo.opera.com", "go-updater.brave.com"
+    };
+
+    public static BrowserExtension ParseExtensionManifest(string json, string browser, string profile, string id,
+                                                            string folderPath, string resolvedName, bool hasVerifiedContents) {
+        if (string.IsNullOrEmpty(json)) return null;
+        try {
+            ExtManifestDto dto;
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            using (var ms = new MemoryStream(bytes)) {
+                var ser = new DataContractJsonSerializer(typeof(ExtManifestDto));
+                dto = ser.ReadObject(ms) as ExtManifestDto;
+            }
+            if (dto == null) return null;
+
+            var perms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (dto.Permissions != null) {
+                for (int i = 0; i < dto.Permissions.Length; i++) {
+                    if (!string.IsNullOrEmpty(dto.Permissions[i])) perms.Add(dto.Permissions[i].Trim());
+                }
+            }
+            if (dto.HostPermissions != null) {
+                for (int i = 0; i < dto.HostPermissions.Length; i++) {
+                    if (!string.IsNullOrEmpty(dto.HostPermissions[i])) perms.Add(dto.HostPermissions[i].Trim());
+                }
+            }
+
+            bool broadHost = false;
+            var flagged = new List<string>();
+            bool hasCookies = false, hasWebReq = false, hasNative = false, hasDebugger = false, hasProxy = false, hasClipboard = false;
+
+            foreach (string p in perms) {
+                string low = p.ToLowerInvariant();
+                for (int i = 0; i < BroadHostPatterns.Length; i++) {
+                    if (low == BroadHostPatterns[i]) { broadHost = true; break; }
+                }
+                for (int i = 0; i < HighImpactPerms.Length; i++) {
+                    if (low == HighImpactPerms[i]) {
+                        flagged.Add(p);
+                        if (low == "cookies") hasCookies = true;
+                        else if (low == "webrequest" || low == "webrequestblocking") hasWebReq = true;
+                        else if (low == "nativemessaging") hasNative = true;
+                        else if (low == "debugger") hasDebugger = true;
+                        else if (low == "proxy") hasProxy = true;
+                        else if (low == "clipboardread") hasClipboard = true;
+                        break;
+                    }
+                }
+            }
+
+            bool trustedUpdate = false;
+            if (!string.IsNullOrEmpty(dto.UpdateUrl)) {
+                string uLow = dto.UpdateUrl.ToLowerInvariant();
+                for (int i = 0; i < TrustedUpdateHosts.Length; i++) {
+                    if (uLow.Contains(TrustedUpdateHosts[i])) { trustedUpdate = true; break; }
+                }
+            }
+            bool sideloaded = !hasVerifiedContents && !trustedUpdate;
+            bool sensitivePerms = flagged.Count > 0;
+
+            string risk;
+            if ((sideloaded && (broadHost || sensitivePerms))
+                || (broadHost && (hasCookies || hasWebReq || hasNative || hasDebugger || hasProxy))) {
+                risk = "High";
+            } else if (sideloaded || broadHost || hasCookies || hasNative || hasClipboard || hasDebugger || hasProxy) {
+                risk = "Medium";
+            } else {
+                risk = "Low";
+            }
+
+            var reasons = new List<string>();
+            if (sideloaded) reasons.Add("Sideloaded / unverified");
+            if (broadHost) reasons.Add("All websites access");
+            if (flagged.Count > 0) reasons.Add(string.Join(", ", flagged.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray()));
+
+            string name = !string.IsNullOrEmpty(resolvedName) ? resolvedName : (dto.Name ?? id);
+            if (name.StartsWith("__MSG_", StringComparison.OrdinalIgnoreCase)) name = id;
+
+            return new BrowserExtension {
+                Browser = browser ?? "",
+                Profile = profile ?? "",
+                Id = id ?? "",
+                Name = name,
+                Version = dto.Version ?? "",
+                Risk = risk,
+                Reasons = reasons.Count == 0 ? "Standard permissions" : string.Join(" · ", reasons.ToArray()),
+                FolderPath = folderPath ?? "",
+                Sideloaded = sideloaded
             };
         } catch {
             return null;

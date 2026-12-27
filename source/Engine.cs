@@ -43,6 +43,11 @@ public class Engine {
     readonly object gate = new object();
     readonly object logGate = new object();
     readonly Dictionary<string, DateTime> recent = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<int, Tuple<string, string>> pidPathCache = new Dictionary<int, Tuple<string, string>>();
+    readonly Dictionary<string, ConnRecord> connHistory = new Dictionary<string, ConnRecord>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, string> dnsCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    DateTime lastDnsRefresh = DateTime.MinValue;
+    string lastHostsStamp = "";
     readonly string dir, settingsFile, logFile, oldLogFile, auditFile, auditCheckFile;
     public readonly Folders F = Win.Folders();
 
@@ -63,6 +68,7 @@ public class Engine {
     List<string> trusted = new List<string>();
     List<string> knownPorts = new List<string>();
     List<string> knownStartup = new List<string>();
+    List<string> knownExclusions = new List<string>();
     List<string> cutAdapters = new List<string>();
     string inboundBefore = "";
 
@@ -94,6 +100,25 @@ public class Engine {
     public List<string> GetTrusted() { lock (gate) { return new List<string>(trusted); } }
     public List<string> GetCutAdapters() { lock (gate) { return new List<string>(cutAdapters); } }
     public List<BrowserWatch> GetBrowserFiles() { lock (gate) { return browserFiles.Select(b => new BrowserWatch { Path = b.Path, Family = b.Family }).ToList(); } }
+    public List<ConnRecord> GetRecentConnections() {
+        lock (gate) {
+            return connHistory.Values
+                .OrderByDescending(c => c.LastSeen)
+                .Select(c => new ConnRecord {
+                    FirstSeen = c.FirstSeen, LastSeen = c.LastSeen, Proto = c.Proto,
+                    Program = c.Program, Path = c.Path, Remote = c.Remote,
+                    Domain = c.Domain, RemotePort = c.RemotePort, Pid = c.Pid
+                }).ToList();
+        }
+    }
+    public void ClearRecentConnections() { lock (gate) { connHistory.Clear(); } }
+    public string GetCachedDnsDomain(string ip) {
+        if (string.IsNullOrEmpty(ip)) return "";
+        lock (gate) {
+            string d;
+            return dnsCache.TryGetValue(ip, out d) ? d : "";
+        }
+    }
 
     public Engine() {
         dir = Win.PrepareStateDir();
@@ -140,6 +165,7 @@ public class Engine {
             trusted = list("trusted");
             knownPorts = schema < CurrentSchema ? new List<string>() : list("ports");
             knownStartup = list("startup");
+            knownExclusions = list("exclusions");
             cutAdapters = list("cut");
 
             GuardOn = s("guard") == "1";
@@ -170,6 +196,7 @@ public class Engine {
                 "trusted=" + l(trusted),
                 "ports=" + l(knownPorts),
                 "startup=" + l(knownStartup),
+                "exclusions=" + l(knownExclusions),
                 "cut=" + l(cutAdapters)
             }, Encoding.UTF8);
 
@@ -220,7 +247,7 @@ public class Engine {
     }
 
     public void Start() {
-        loop = new Thread(Loop) { IsBackground = true };
+        loop = new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
         loop.Start();
     }
 
@@ -241,18 +268,20 @@ public class Engine {
 
     void Loop() {
         Try("Startup check", () => { AutoStart = Win.AutoStartOn(); });
+        lastHostsStamp = Win.GetHostsStamp();
         if (GuardOn) Try("Decoy guard", StartGuard);
         for (int tick = 0; !quit; tick++) {
-            bool slow = tick % 6 == 0;
-            try { Check(slow); Ready = true; }
-            catch (Exception x) { if (slow) Log("Error", "", "Protection check: " + (x.InnerException ?? x).Message); }
+            bool medium = tick % 6 == 0;   // every 60s
+            bool slow = tick % 30 == 0;    // every 5 min
+            try { Check(medium, slow); Ready = true; }
+            catch (Exception x) { if (medium) Log("Error", "", "Protection check: " + (x.InnerException ?? x).Message); }
             Notify();
-            for (int i = 0; i < 25 && !quit; i++) Thread.Sleep(200);
+            for (int i = 0; i < 50 && !quit; i++) Thread.Sleep(200); // 10s fast interval (low CPU)
         }
     }
 
-    // Runs every 5 seconds; slower checks (Defender, Startup, drift/tamper checks) every 30 seconds.
-    void Check(bool slow) {
+    // Tiered low-overhead loop: fast=10s, medium=60s, slow=5min.
+    void Check(bool medium, bool slow) {
         FirewallOn = Win.FirewallOn();
         FirewallKnown = true;
         if (!FirewallOn && !fwWasOff) Log("Alert", "", "Windows Firewall is off.");
@@ -268,11 +297,14 @@ public class Engine {
             Log("Fixed", "", "Something allowed incoming connections. Blocked them again.");
         }
 
-        List<NetRow> net = Win.Network();
+        List<NetRow> net = Win.NetworkFast(pidPathCache);
         var open = net.Where(Logic.IsOpenPort).GroupBy(Logic.PortKey, StringComparer.OrdinalIgnoreCase).ToList();
         OpenPorts = open.Count;
         bool changed = false;
 
+        DateTime now = DateTime.Now;
+        var outside = net.Where(Logic.IsOutside).ToList();
+        bool needDns = false;
         lock (gate) {
             bool firstPorts = knownPorts.Count == 0;
             foreach (var g in open) {
@@ -285,9 +317,50 @@ public class Engine {
                     }
                 }
             }
+            for (int i = 0; i < outside.Count; i++) {
+                NetRow r = outside[i];
+                if (!string.IsNullOrEmpty(r.Remote) && !dnsCache.ContainsKey(r.Remote)) needDns = true;
+            }
         }
 
-        if (slow) {
+        // Refresh local DNS cache (zero network packets) only when an unseen remote IP appears, max once per 15s.
+        if (needDns && (now - lastDnsRefresh).TotalSeconds >= 15) {
+            lastDnsRefresh = now;
+            Dictionary<string, string> freshDns = Win.GetLocalDnsMap();
+            if (freshDns.Count > 0) {
+                lock (gate) {
+                    foreach (var kv in freshDns) dnsCache[kv.Key] = kv.Value;
+                    if (dnsCache.Count > 512) dnsCache = freshDns;
+                }
+            }
+        }
+
+        lock (gate) {
+            for (int i = 0; i < outside.Count; i++) {
+                NetRow r = outside[i];
+                string dom = "";
+                if (!string.IsNullOrEmpty(r.Remote)) dnsCache.TryGetValue(r.Remote, out dom);
+                var rec = new ConnRecord {
+                    FirstSeen = now, LastSeen = now, Proto = r.Proto,
+                    Program = r.Name, Path = r.Path, Remote = r.Remote,
+                    Domain = dom ?? "", RemotePort = r.RemotePort, Pid = r.Pid
+                };
+                ConnRecord existing;
+                if (connHistory.TryGetValue(rec.Key, out existing)) {
+                    existing.LastSeen = now;
+                    existing.Pid = r.Pid;
+                    if (string.IsNullOrEmpty(existing.Domain) && !string.IsNullOrEmpty(rec.Domain)) existing.Domain = rec.Domain;
+                } else {
+                    connHistory[rec.Key] = rec;
+                }
+            }
+            if (connHistory.Count > 200) {
+                var drop = connHistory.OrderBy(kv => kv.Value.LastSeen).Take(connHistory.Count - 200).Select(kv => kv.Key).ToList();
+                for (int i = 0; i < drop.Count; i++) connHistory.Remove(drop[i]);
+            }
+        }
+
+        if (medium) {
             Av = Win.Defender();
             bool off = Av.Known && !Av.On && Av.OtherAv == "";
             if (off && !avWasOff) {
@@ -313,7 +386,45 @@ public class Engine {
             if (!off) avTamperAlerted = false;
             avWasOff = off;
 
-            List<StartupItem> startup = Win.Startup();
+            // Monitor Defender exclusions (catches malware adding C:\ or .exe exclusions)
+            List<ExclusionItem> excl = Win.GetDefenderExclusions();
+            lock (gate) {
+                bool firstEx = knownExclusions.Count == 0;
+                for (int i = 0; i < excl.Count; i++) {
+                    ExclusionItem ex = excl[i];
+                    if (!knownExclusions.Contains(ex.Key, StringComparer.OrdinalIgnoreCase)) {
+                        knownExclusions.Add(ex.Key);
+                        changed = true;
+                        if (!firstEx) {
+                            Log("Alert", ex.Value, "New Defender " + ex.Kind.ToLowerInvariant() + " exclusion added: " + ex.Value + (ex.Broad ? " (BROAD / DANGEROUS)" : ""));
+                        } else if (ex.Broad) {
+                            Log("Alert", ex.Value, "Broad Defender " + ex.Kind.ToLowerInvariant() + " exclusion detected: " + ex.Value);
+                        }
+                    }
+                }
+            }
+
+            // Monitor hosts file via single NTFS stat (zero read unless modified)
+            string stamp = Win.GetHostsStamp();
+            if (!string.IsNullOrEmpty(stamp) && stamp != lastHostsStamp) {
+                bool hadPrev = !string.IsNullOrEmpty(lastHostsStamp);
+                lastHostsStamp = stamp;
+                if (hadPrev) {
+                    List<HostEntry> entries = Win.ReadHostsEntries();
+                    int badCount = entries.Count(e => e.Suspicious);
+                    Log("Alert", Win.HostsFilePath, badCount > 0
+                        ? ("Windows hosts file was modified (" + badCount + " suspicious override(s)). Open Security Audit to inspect.")
+                        : "Windows hosts file was modified.");
+                }
+            }
+
+            if (AutoCheckUpdates && (DateTime.Now - lastUpdateCheck).TotalHours >= 6) {
+                try { CheckForUpdates(false); } catch { }
+            }
+        }
+
+        if (slow) {
+            List<StartupItem> startup = Win.StartupQuick();
             lock (gate) {
                 bool firstS = knownStartup.Count == 0;
                 foreach (StartupItem s in startup) {
@@ -327,10 +438,6 @@ public class Engine {
 
             if (GuardOn) {
                 CheckAndRepairDrift();
-            }
-
-            if (AutoCheckUpdates && (DateTime.Now - lastUpdateCheck).TotalHours >= 6) {
-                try { CheckForUpdates(false); } catch { }
             }
         }
 

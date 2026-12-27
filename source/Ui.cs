@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.1.0.0")]
-[assembly: AssemblyFileVersion("3.1.0.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyFileVersion("3.2.0.0")]
 
 namespace DecoyGuard {
 static class T {
@@ -497,13 +497,21 @@ class Main : Form {
     Btn bRuleAdd, bRuleRemove, bRuleRepair, bRuleOpen;
 
     // Network
-    class NetItem { public NetRow R; public SigInfo Sig; public string Check; public bool Odd; }
+    class NetItem { public NetRow R; public SigInfo Sig; public string Check; public bool Odd; public string Domain = ""; public DateTime LastSeen; }
     List<NetItem> netCache = new List<NetItem>();
     Grid gNet;
-    Btn segNet, segPort;
+    Btn segNet, segPort, segHist, btnClearHist;
     SearchBox netSearch;
-    bool showPorts, netBusy;
+    string netMode = "conn";
+    bool netBusy;
     Label netNote;
+
+    // Security Audit (on-demand — zero background cost)
+    string auditTab = "ext";
+    Btn segExt, segExcl, segHosts, bAuditAction, bAuditOpen, bAuditRefresh;
+    Label auditNote;
+    Grid gAudit;
+    ToolStripMenuItem trayCutItem;
 
     // Startup
     class StartRow { public StartupItem I; public SigInfo Sig; public string Check; public bool Odd; public string StatusText; }
@@ -555,6 +563,7 @@ class Main : Form {
         pages["Decoys & Rules"] = BuildRules();
         pages["Network"] = BuildNetwork();
         pages["Startup apps"] = BuildStartup();
+        pages["Security Audit"] = BuildAudit();
         pages["Scan"] = BuildScan();
         pages["Activity"] = BuildActivity();
 
@@ -604,7 +613,10 @@ class Main : Form {
         tray.DoubleClick += (s, a) => Reveal();
         tray.ContextMenuStrip = DarkDialog.NewMenu();
         tray.ContextMenuStrip.Items.Add("Open DecoyGuard", null, (s, a) => Reveal());
+        tray.ContextMenuStrip.Items.Add("Check for updates", null, (s, a) => { Reveal(); CheckUpdatesClick(); });
         tray.ContextMenuStrip.Items.Add("Run safe test", null, (s, a) => Work("Starting self-test...", en.Test));
+        trayCutItem = new ToolStripMenuItem("Cut internet", null, (s, a) => CutOrReconnect());
+        tray.ContextMenuStrip.Items.Add(trayCutItem);
         tray.ContextMenuStrip.Items.Add(new ToolStripSeparator());
         tray.ContextMenuStrip.Items.Add("Exit", null, (s, a) => ExitApp());
         UpdateTrayIcon(T.Muted, true, "DecoyGuard - checking...");
@@ -730,6 +742,7 @@ class Main : Form {
         if (name == "Decoys & Rules") LoadRules();
         if (name == "Network") LoadNet();
         if (name == "Startup apps") LoadStartup();
+        if (name == "Security Audit") LoadAudit();
         if (name == "Scan") LoadThreats();
         if (name == "Activity") FillLog();
     }
@@ -1000,6 +1013,7 @@ class Main : Form {
 
         string ct = cut ? "Reconnect" : "Cut internet";
         if (bCut.Text != ct) { bCut.Text = ct; bCut.Width = TextRenderer.MeasureText(ct, bCut.Font).Width + T.P(26); }
+        if (trayCutItem != null && trayCutItem.Text != ct) trayCutItem.Text = ct;
 
         LayoutBanner();
         banner.Invalidate();
@@ -1117,13 +1131,14 @@ class Main : Form {
 
     // ---- Network ----
     Panel BuildNetwork() {
-        var p = Page("Network", "Active outbound connections (TCP) and listening ports (TCP & UDP).");
-        segNet = new Btn("Internet connections", () => { showPorts = false; LoadNet(); });
-        segPort = new Btn("Open ports (TCP/UDP)", () => { showPorts = true; LoadNet(); });
-        netSearch = new SearchBox(220);
+        var p = Page("Network", "Active connections with local DNS domains, open TCP/UDP ports, and short-lived connection history.");
+        segNet = new Btn("Connections", () => { netMode = "conn"; LoadNet(); });
+        segPort = new Btn("Open ports", () => { netMode = "ports"; LoadNet(); });
+        segHist = new Btn("Recent history", () => { netMode = "hist"; LoadNet(); });
+        netSearch = new SearchBox(180);
         netSearch.TextChanged += (s, e) => RenderNet();
         var searchLbl = T.Lbl("Filter:", 13, T.Muted);
-        searchLbl.Width = T.P(44);
+        searchLbl.Width = T.P(40);
         searchLbl.Height = T.P(30);
         searchLbl.TextAlign = ContentAlignment.MiddleRight;
 
@@ -1131,7 +1146,8 @@ class Main : Form {
         netNote.Dock = DockStyle.Top;
         netNote.Height = T.P(26);
 
-        gNet = new Grid("Proto", 8, "Program", 17, "Signature", 24, "State", 12, "Address", 20, "File", 34);
+        gNet = new Grid("Proto", 8, "Program", 16, "Signature / Seen", 23, "State", 11, "Domain / Address", 24, "File", 28);
+        gNet.DoubleClick += (s, e) => InspectNet();
         var menu = DarkDialog.NewMenu();
         menu.Items.Add("Inspect details", null, (s, e) => InspectNet());
         menu.Items.Add("Show file", null, (s, e) => { var n = gNet.Picked as NetItem; if (n != null) ShowFile(n.R.Path); });
@@ -1143,18 +1159,22 @@ class Main : Form {
         menu.Items.Add("Close program", null, (s, e) => NetAct("Close this program? Unsaved work in it is lost.", n => en.KillProgram(n.R.Pid, n.R.Path)));
         gNet.ContextMenuStrip = menu;
 
+        btnClearHist = new Btn("Clear history", () => { en.ClearRecentConnections(); LoadNet(); });
+        btnClearHist.Visible = false;
+
         var act = Bar(
             new Btn("Details", InspectNet),
             new Btn("Close program", () => NetAct("Close this program? Unsaved work in it is lost.", n => en.KillProgram(n.R.Pid, n.R.Path))),
             new Btn("Block internet", () => NetAct("Block this program from the internet?", n => en.Block(n.R.Path))),
             new Btn("Unblock", () => NetAct(null, n => en.Unblock(n.R.Path))),
-            new Btn("Show file", () => { var n = gNet.Picked as NetItem; if (n == null) Say("Select a row first.", T.Warn); else ShowFile(n.R.Path); })
+            new Btn("Show file", () => { var n = gNet.Picked as NetItem; if (n == null) Say("Select a row first.", T.Warn); else ShowFile(n.R.Path); }),
+            btnClearHist
         );
         act.Dock = DockStyle.Bottom;
         act.Padding = new Padding(0, T.P(10), 0, 0);
         act.Height = T.P(54);
 
-        Stack(p, Bar(segNet, segPort, searchLbl, netSearch), netNote, act, gNet);
+        Stack(p, Bar(segNet, segPort, segHist, searchLbl, netSearch), netNote, act, gNet);
         return p;
     }
 
@@ -1162,17 +1182,18 @@ class Main : Form {
         var n = gNet.Picked as NetItem;
         if (n == null) { Say("Select a row first.", T.Warn); return; }
         Work("Gathering details...", () => {
-            ProcInfo pi = Win.GetProcInfo(n.R.Pid);
-            string sha = Win.Sha256(n.R.Path);
-            string body = "Program:   " + n.R.Name + " (PID " + n.R.Pid + ")"
+            ProcInfo pi = n.R.Pid > 4 ? Win.GetProcInfo(n.R.Pid) : new ProcInfo();
+            string sha = File.Exists(n.R.Path) ? Win.Sha256(n.R.Path) : "";
+            string body = "Program:   " + n.R.Name + (n.R.Pid > 0 ? " (PID " + n.R.Pid + ")" : "")
                 + "\r\nPath:      " + n.R.Path
                 + "\r\nSignature: " + n.Check
                 + "\r\nSHA-256:   " + (sha == "" ? "Unavailable" : sha)
                 + "\r\nProtocol:  " + n.R.Proto + " (" + n.R.State + ")"
-                + "\r\nLocal:     " + n.R.Local + ":" + n.R.LocalPort
-                + "\r\nRemote:    " + (n.R.Remote == "" ? "-" : n.R.Remote + ":" + n.R.RemotePort)
-                + "\r\nParent:    " + (pi.ParentPath == "" ? ("PID " + pi.ParentPid) : pi.ParentPath)
-                + "\r\nCommand:   " + (pi.CommandLine == "" ? "Unavailable" : pi.CommandLine);
+                + (string.IsNullOrEmpty(n.R.Local) ? "" : "\r\nLocal:     " + n.R.Local + ":" + n.R.LocalPort)
+                + (n.R.Remote == "" ? "" : "\r\nRemote:    " + n.R.Remote + ":" + n.R.RemotePort)
+                + (string.IsNullOrEmpty(n.Domain) ? "" : "\r\nDomain:    " + n.Domain + " (from local Windows DNS cache)")
+                + "\r\nParent:    " + (string.IsNullOrEmpty(pi.ParentPath) ? ("PID " + pi.ParentPid) : pi.ParentPath)
+                + "\r\nCommand:   " + (string.IsNullOrEmpty(pi.CommandLine) ? "Unavailable" : pi.CommandLine);
             Post(() => DarkDialog.ShowDetails(this, "Connection Details", body, sha));
         });
     }
@@ -1188,28 +1209,57 @@ class Main : Form {
     }
 
     void LoadNet() {
-        StyleSeg(segNet, !showPorts);
-        StyleSeg(segPort, showPorts);
+        StyleSeg(segNet, netMode == "conn");
+        StyleSeg(segPort, netMode == "ports");
+        StyleSeg(segHist, netMode == "hist");
+        btnClearHist.Visible = (netMode == "hist");
         if (netBusy) return;
         netBusy = true;
-        bool ports = showPorts;
+        string mode = netMode;
         Task.Run(() => {
             var items = new List<NetItem>();
             string err = null;
             try {
-                foreach (var g in Win.Network()
-                    .Where(r => ports ? Logic.IsOpenPort(r) : Logic.IsOutside(r))
-                    .GroupBy(r => r.Pid + "|" + r.Proto + "|" + (ports ? "" + r.LocalPort : r.Remote + "|" + r.RemotePort))) {
-                    NetRow r = g.First();
-                    SigInfo sig = Win.CheckSignature(r.Path);
-                    bool odd;
-                    string c = Logic.Describe(r.Path, sig, en.F, out odd);
-                    items.Add(new NetItem { R = r, Sig = sig, Check = c, Odd = odd });
+                if (mode == "hist") {
+                    Dictionary<string, string> dns = Win.GetLocalDnsMap();
+                    foreach (ConnRecord c in en.GetRecentConnections()) {
+                        string dom = c.Domain;
+                        if (string.IsNullOrEmpty(dom) && !string.IsNullOrEmpty(c.Remote)) {
+                            if (!dns.TryGetValue(c.Remote, out dom)) dom = en.GetCachedDnsDomain(c.Remote);
+                        }
+                        SigInfo sig = File.Exists(c.Path) ? Win.CheckSignature(c.Path) : new SigInfo { Status = SigStatus.Unsigned };
+                        bool odd;
+                        Logic.Describe(c.Path, sig, en.F, out odd);
+                        items.Add(new NetItem {
+                            R = new NetRow { Proto = c.Proto, State = "Recent", Remote = c.Remote, RemotePort = c.RemotePort, Path = c.Path, Name = c.Program, Pid = c.Pid },
+                            Sig = sig,
+                            Check = "Seen " + c.LastSeen.ToString("HH:mm:ss"),
+                            Odd = odd,
+                            Domain = dom ?? "",
+                            LastSeen = c.LastSeen
+                        });
+                    }
+                } else {
+                    bool ports = (mode == "ports");
+                    Dictionary<string, string> dns = ports ? new Dictionary<string, string>() : Win.GetLocalDnsMap();
+                    foreach (var g in Win.Network()
+                        .Where(r => ports ? Logic.IsOpenPort(r) : Logic.IsOutside(r))
+                        .GroupBy(r => r.Pid + "|" + r.Proto + "|" + (ports ? "" + r.LocalPort : r.Remote + "|" + r.RemotePort))) {
+                        NetRow r = g.First();
+                        SigInfo sig = Win.CheckSignature(r.Path);
+                        bool odd;
+                        string c = Logic.Describe(r.Path, sig, en.F, out odd);
+                        string dom = "";
+                        if (!ports && !string.IsNullOrEmpty(r.Remote)) {
+                            if (!dns.TryGetValue(r.Remote, out dom)) dom = en.GetCachedDnsDomain(r.Remote);
+                        }
+                        items.Add(new NetItem { R = r, Sig = sig, Check = c, Odd = odd, Domain = dom ?? "" });
+                    }
                 }
             } catch (Exception x) { err = x.Message; }
             Post(() => {
                 netBusy = false;
-                if (ports != showPorts) { LoadNet(); return; }
+                if (mode != netMode) { LoadNet(); return; }
                 if (err != null) { Say(err, T.Bad); return; }
                 netCache = items;
                 RenderNet();
@@ -1224,20 +1274,37 @@ class Main : Form {
             || (x.Check ?? "").ToLowerInvariant().Contains(q)
             || (x.R.Path ?? "").ToLowerInvariant().Contains(q)
             || (x.R.Remote ?? "").ToLowerInvariant().Contains(q)
+            || (x.Domain ?? "").ToLowerInvariant().Contains(q)
             || x.R.LocalPort.ToString().Contains(q)
-            || (x.R.Proto ?? "").ToLowerInvariant().Contains(q))
-            .OrderByDescending(x => x.Odd)
-            .ThenBy(x => x.R.Name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+            || (x.R.Proto ?? "").ToLowerInvariant().Contains(q));
 
-        int odd = filtered.Count(x => x.Odd);
-        netNote.Text = showPorts
-            ? filtered.Count + " listening socket(s) (TCP & UDP). Listening does not mean reachable: Windows Firewall still filters inbound traffic."
-            : (odd == 0 ? "No unsigned, revoked, or suspicious programs connected right now (" + filtered.Count + " total)." : odd + " suspicious/unsigned connection(s) shown out of " + filtered.Count + ".");
-        netNote.ForeColor = !showPorts && odd > 0 ? T.Warn : T.Muted;
+        var list = (netMode == "hist")
+            ? filtered.OrderByDescending(x => x.LastSeen).ToList()
+            : filtered.OrderByDescending(x => x.Odd).ThenBy(x => x.R.Name, StringComparer.OrdinalIgnoreCase).ToList();
 
-        gNet.Fill(filtered,
-            x => new[] { x.R.Proto, x.R.Name, x.Check, x.R.State, showPorts ? "Port " + x.R.LocalPort : x.R.Remote + ":" + x.R.RemotePort, x.R.Path },
+        int odd = list.Count(x => x.Odd);
+        if (netMode == "ports") {
+            netNote.Text = list.Count + " listening socket(s) (TCP & UDP). Windows Firewall still filters inbound access.";
+            netNote.ForeColor = T.Muted;
+        } else if (netMode == "hist") {
+            netNote.Text = list.Count + " recent outbound connection(s) captured passively (max 200). Domains come strictly from local Windows DNS cache.";
+            netNote.ForeColor = odd > 0 ? T.Warn : T.Muted;
+        } else {
+            netNote.Text = odd == 0
+                ? "No unsigned, revoked, or suspicious programs connected right now (" + list.Count + " total)."
+                : odd + " suspicious/unsigned connection(s) out of " + list.Count + ".";
+            netNote.ForeColor = odd > 0 ? T.Warn : T.Muted;
+        }
+
+        gNet.Fill(list,
+            x => new[] {
+                x.R.Proto,
+                x.R.Name,
+                x.Check,
+                x.R.State,
+                netMode == "ports" ? ("Port " + x.R.LocalPort) : (string.IsNullOrEmpty(x.Domain) ? (x.R.Remote + ":" + x.R.RemotePort) : (x.Domain + " (" + x.R.Remote + ":" + x.R.RemotePort + ")")),
+                x.R.Path
+            },
             x => x.R.Pid + "|" + x.R.Proto + "|" + x.R.LocalPort + "|" + x.R.Remote + "|" + x.R.RemotePort,
             x => (x.Sig != null && (x.Sig.Status == SigStatus.Revoked || x.Sig.Status == SigStatus.Invalid)) ? T.Bad : (x.Odd ? T.Warn : T.Text));
     }
@@ -1408,6 +1475,122 @@ class Main : Form {
                 : (!r.I.Enabled) ? T.Muted
                 : T.Text);
         UpdateStartupButtons();
+    }
+
+    // ---- Security Audit (on-demand only — zero idle CPU cost) ----
+    Panel BuildAudit() {
+        var p = Page("Security Audit", "On-demand checks for browser extensions, Defender exclusions, and hosts file overrides.");
+        segExt = new Btn("Browser extensions", () => { auditTab = "ext"; LoadAudit(); });
+        segExcl = new Btn("Defender exclusions", () => { auditTab = "excl"; LoadAudit(); });
+        segHosts = new Btn("hosts file", () => { auditTab = "hosts"; LoadAudit(); });
+
+        auditNote = T.Lbl("", 13, T.Muted);
+        auditNote.Dock = DockStyle.Top;
+        auditNote.Height = T.P(26);
+
+        gAudit = new Grid("Risk / Type", 14, "Browser / IP", 16, "Item / Host", 28, "Details / Note", 42);
+        gAudit.DoubleClick += (s, e) => AuditInspect();
+
+        bAuditAction = new Btn("Details", AuditInspect);
+        bAuditOpen = new Btn("Open folder", AuditOpen);
+        bAuditRefresh = new Btn("Rescan", LoadAudit);
+
+        var act = Bar(bAuditAction, bAuditOpen, bAuditRefresh);
+        act.Dock = DockStyle.Bottom;
+        act.Padding = new Padding(0, T.P(10), 0, 0);
+        act.Height = T.P(54);
+
+        Stack(p, Bar(segExt, segExcl, segHosts), auditNote, act, gAudit);
+        return p;
+    }
+
+    void AuditInspect() {
+        object pick = gAudit.Picked;
+        if (pick is BrowserExtension) {
+            var e = (BrowserExtension)pick;
+            string body = "Extension:  " + e.Name
+                + "\r\nID:         " + e.Id
+                + "\r\nVersion:    " + e.Version
+                + "\r\nBrowser:    " + e.Browser + " (" + e.Profile + ")"
+                + "\r\nRisk:       " + e.Risk + (e.Sideloaded ? " (sideloaded / unverified)" : "")
+                + "\r\nReasons:    " + e.Reasons
+                + "\r\nFolder:     " + e.FolderPath;
+            DarkDialog.ShowDetails(this, "Browser Extension Details", body);
+        } else if (pick is ExclusionItem) {
+            var ex = (ExclusionItem)pick;
+            string body = "Type:   " + ex.Kind
+                + "\r\nTarget: " + ex.Value
+                + "\r\nRisk:   " + (ex.Broad ? "BROAD / HIGH RISK (review immediately in Windows Security)" : "Standard");
+            DarkDialog.ShowDetails(this, "Defender Exclusion Details", body);
+        } else if (pick is HostEntry) {
+            var h = (HostEntry)pick;
+            string body = "IP:     " + h.Ip
+                + "\r\nHost:   " + h.Host
+                + "\r\nStatus: " + (h.Suspicious ? ("Suspicious — " + h.Reason) : "Standard");
+            DarkDialog.ShowDetails(this, "hosts Entry Details", body);
+        } else {
+            Say("Select a row first.", T.Warn);
+        }
+    }
+
+    void AuditOpen() {
+        if (auditTab == "ext") {
+            var e = gAudit.Picked as BrowserExtension;
+            if (e != null && Directory.Exists(e.FolderPath)) Win.OpenExplorerSelect(Path.Combine(e.FolderPath, "manifest.json"));
+            else Say("Select an extension first.", T.Warn);
+        } else if (auditTab == "excl") {
+            Process.Start("windowsdefender://exclusions/");
+        } else {
+            ShowFile(Win.HostsFilePath);
+        }
+    }
+
+    void LoadAudit() {
+        StyleSeg(segExt, auditTab == "ext");
+        StyleSeg(segExcl, auditTab == "excl");
+        StyleSeg(segHosts, auditTab == "hosts");
+
+        bAuditOpen.Text = auditTab == "ext" ? "Open folder" : auditTab == "excl" ? "Windows Security" : "Show hosts file";
+        bAuditOpen.Width = TextRenderer.MeasureText(bAuditOpen.Text, bAuditOpen.Font).Width + T.P(26);
+
+        if (auditTab == "ext") {
+            var list = new List<BrowserExtension>();
+            Work("Scanning browser extensions...", () => { list = Win.ScanBrowserExtensions(); }, () => {
+                int hi = list.Count(x => x.Risk == "High");
+                auditNote.Text = list.Count + " extension(s) found across Chromium browsers (" + hi + " high-risk). Review sideloaded or broad-access items.";
+                auditNote.ForeColor = hi > 0 ? T.Bad : T.Muted;
+                gAudit.Fill(list,
+                    x => new[] { x.Risk, x.Browser + " (" + x.Profile + ")", x.Name + (x.Version != "" ? " v" + x.Version : ""), x.Reasons },
+                    x => x.Browser + "|" + x.Profile + "|" + x.Id,
+                    x => x.Risk == "High" ? T.Bad : x.Risk == "Medium" ? T.Warn : T.Text);
+            });
+        } else if (auditTab == "excl") {
+            var list = new List<ExclusionItem>();
+            Work("Reading Defender exclusions...", () => { list = Win.GetDefenderExclusions(); }, () => {
+                int broad = list.Count(x => x.Broad);
+                auditNote.Text = list.Count == 0
+                    ? "No Microsoft Defender exclusions configured (good)."
+                    : (list.Count + " exclusion(s) found (" + broad + " broad/dangerous). Malware often adds C:\\ or .exe exclusions here.");
+                auditNote.ForeColor = broad > 0 ? T.Bad : T.Muted;
+                gAudit.Fill(list,
+                    x => new[] { x.Broad ? "HIGH" : "Normal", x.Kind, x.Value, x.Broad ? "Broad exclusion — hides threats from Defender" : "Scoped exclusion" },
+                    x => x.Key,
+                    x => x.Broad ? T.Bad : T.Text);
+            });
+        } else {
+            var list = new List<HostEntry>();
+            Work("Reading Windows hosts file...", () => { list = Win.ReadHostsEntries(); }, () => {
+                int bad = list.Count(x => x.Suspicious);
+                auditNote.Text = list.Count == 0
+                    ? "No custom entries in Windows hosts file (clean)."
+                    : (list.Count + " custom entry/entries in hosts (" + bad + " suspicious).");
+                auditNote.ForeColor = bad > 0 ? T.Bad : T.Muted;
+                gAudit.Fill(list,
+                    x => new[] { x.Suspicious ? "Suspicious" : "Custom", x.Ip, x.Host, x.Suspicious ? x.Reason : "Local / sinkhole override" },
+                    x => x.Ip + "|" + x.Host,
+                    x => x.Suspicious ? T.Bad : T.Text);
+            });
+        }
     }
 
     // ---- Scan ----
