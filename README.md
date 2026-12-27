@@ -1,8 +1,22 @@
-# DecoyGuard (v3.1)
+# DecoyGuard (v3.2)
 
-DecoyGuard is a lightweight, 100% local Windows security utility that combines **decoy (honeypot) file monitoring**, **browser credential-store monitoring**, **Defender integration**, **network/port visibility**, **full startup app management**, and a **one-click network kill-switch**.
+[![Build, Test & Release](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml)
 
-It opens **no listening ports** and sends **no telemetry**. The **only** outbound network request DecoyGuard makes is an optional HTTPS check to `api.github.com` / `github.com` when the **Check for updates on GitHub** switch is enabled (or when you click **Check updates** or **VirusTotal**).
+DecoyGuard is a lightweight, 100% local Windows security utility that combines **decoy (honeypot) file monitoring**, **browser credential-store monitoring**, **Defender exclusion & `hosts` tamper alerts**, **on-demand browser extension auditing**, **network/DNS visibility**, **full startup app management**, and a **one-click network kill-switch**.
+
+It opens **no listening ports** and sends **no telemetry**. The **only** outbound network request DecoyGuard makes is an optional HTTPS check to `api.github.com` / `github.com` when **Check for updates on GitHub** is enabled (or when you click **Check updates** or **VirusTotal**).
+
+## Zero-Lag / Low-Overhead Design
+
+Unlike traditional antivirus suites that hook every file open in Windows Explorer, DecoyGuard is explicitly engineered to stay invisible to everyday PC performance:
+
+- **No filesystem minifilter driver & no broad disk scanning:** NTFS auditing is attached **only** to your 4 decoy files and browser credential stores — never to your whole disk, Downloads, or Explorer browsing.
+- **`BelowNormal` priority tiered background loop:**
+  - **Every 10s:** Lightweight Win32 TCP/UDP socket table check using a cached PID map (never calls `Process.GetProcesses()`).
+  - **Every 60s:** Defender status, exclusions, and a single `stat` on the `hosts` file (zero disk reads unless modified).
+  - **Every 5 min:** Lightweight `StartupQuick()` registry baseline (no COM Task Scheduler walks or `WindowsApps` scanning).
+- **100% on-demand heavy audits:** Browser extension scanning, full Scheduled Task enumeration, and SHA-256 hashing run **only** when you open those tabs or inspect an item.
+- **Zero-traffic local DNS:** Domain names next to IP addresses are read strictly from Windows' local DNS cache (`DNS_QUERY_NO_WIRE_QUERY`) — no reverse-DNS lookups over the network.
 
 ## Honest Threat Model
 
@@ -12,7 +26,7 @@ It is important to be clear about what a user-mode security tool can and cannot 
 - **No external dependencies, not a replacement for AV:** Keep Microsoft Defender (or another reputable AV/EDR) enabled. DecoyGuard complements AV by watching high-value local targets and giving you direct visibility into persistence, sockets, signatures, and Defender scans.
 - **Code signing:** Locally compiled builds are unsigned. Windows SmartScreen or third-party AV tools may warn on unsigned executables that monitor the Security Event Log or modify firewall rules. For public distribution, sign binaries with a trusted code-signing certificate (e.g., Microsoft Azure Trusted Signing).
 
-## Key Features (v3.1)
+## Key Features (v3.2)
 
 - **Hardened decoy & browser monitoring**
   - Plants 4 hidden decoy files across **Documents, Desktop, Downloads, and Pictures** (via `SHGetKnownFolderPath`).
@@ -32,7 +46,8 @@ It is important to be clear about what a user-mode security tool can and cannot 
   - Fixed uninstall self-delete race condition.
 - **Authentic dark UI & management**
   - **Decoys & Rules** tab: manage decoy files (add/remove/repair), view watched browser stores, manage trusted apps, and unblock firewall-blocked executables.
-  - **Network** tab: TCP outbound (`Connected` & `Connecting`) and TCP/UDP listening ports, search filter, sortable columns, details inspector, SHA-256 copy, VirusTotal hash lookup.
+  - **Security Audit** tab (on-demand): Scans **Chrome, Edge, Brave, Vivaldi, Opera, and Opera GX extensions** (flags sideloaded/unverified installs and risky permissions like `cookies`, `<all_urls>`, `webRequest`, `nativeMessaging`, `clipboardRead`), inspects **Defender exclusions** (flags broad `C:\`, `.exe`, `powershell.exe` exclusions), and audits the **Windows `hosts` file** (flags sensitive domain overrides and non-local IP redirects).
+  - **Network** tab: TCP outbound (`Connected` & `Connecting`) with **local Windows DNS domain names**, TCP/UDP listening ports, and a bounded **Recent history** view of short-lived connections (max 200), plus search filter, sortable columns, details inspector, SHA-256 copy, VirusTotal hash lookup.
   - **Startup apps** tab: Discovers **Registry `Run`/`RunOnce`** (64-bit, 32-bit, and signed-in `HKU\<SID>`), **Startup folders** (with `.lnk` target resolution), **Microsoft Store / MSIX startup tasks** (`AppModel\SystemAppData`), **Winlogon `Userinit`/`Shell`**, and **both enabled & disabled Scheduled Tasks**. Reads Task Manager's **`StartupApproved`** state, shows live **Running** status, and lets you **Enable/Disable at startup**, **Stop running**, and **Start now** directly in-app.
   - **In-app GitHub Auto-Updater**: Checks `github.com/mr-unknown-here/DecoyGuard/releases/latest` over TLS 1.2 every 6 hours (or manually from the sidebar), restricts download URLs to `github.com` / `*.githubusercontent.com`, verifies the release's **SHA-256 checksum** and binary version, safely swaps the running executable, and restarts cleanly.
   - **Scan** tab: Defender `MpCmdRun.exe` quick/full/folder/update/offline scans with live output, cancellation, and accurate exit code reporting (`0` clean, `2` threat found).

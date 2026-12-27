@@ -13,7 +13,7 @@ if not exist "%CSC%" (
   if /i not "%~1"=="--build-only" pause
   exit /b 1
 )
-echo Building DecoyGuard v3.1.0.0...
+echo Building DecoyGuard v3.2.0.0...
 if exist DecoyGuard.exe del DecoyGuard.exe 2>nul
 if exist DecoyGuard.exe (
   echo DecoyGuard.exe is currently running. Exit DecoyGuard from the system tray and try again.
