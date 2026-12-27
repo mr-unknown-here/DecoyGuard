@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.2.1.0")]
-[assembly: AssemblyFileVersion("3.2.1.0")]
+[assembly: AssemblyVersion("3.3.0.0")]
+[assembly: AssemblyFileVersion("3.3.0.0")]
 
 namespace DecoyGuard {
 static class T {
@@ -221,7 +221,7 @@ static class DarkDialog {
         }
     }
 
-    public static void ShowDetails(IWin32Window owner, string title, string body, string sha256 = "") {
+    public static void ShowDetails(IWin32Window owner, string title, string body, string sha256 = "", Action onQuarantine = null) {
         using (var f = BaseForm(title, 640, 420)) {
             f.FormBorderStyle = FormBorderStyle.Sizable;
             f.MinimumSize = new Size(T.P(500), T.P(300));
@@ -245,6 +245,9 @@ static class DarkDialog {
             var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = T.P(54), BackColor = T.Side, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(T.P(12), T.P(10), T.P(12), 0) };
             bar.Controls.Add(new Btn("Close", () => f.Close(), T.Good));
             bar.Controls.Add(new Btn("Copy all", () => { try { Clipboard.SetText(body); } catch { } }));
+            if (onQuarantine != null) {
+                bar.Controls.Add(new Btn("Quarantine file", () => { f.Close(); onQuarantine(); }, T.Bad));
+            }
             if (!string.IsNullOrEmpty(sha256)) {
                 bar.Controls.Add(new Btn("VirusTotal", () => Win.OpenUrlSafe("https://www.virustotal.com/gui/file/" + sha256)));
                 bar.Controls.Add(new Btn("Copy SHA-256", () => { try { Clipboard.SetText(sha256); } catch { } }));
@@ -253,6 +256,61 @@ static class DarkDialog {
             f.Controls.Add(pad);
             f.Controls.Add(bar);
             f.ShowDialog(owner);
+        }
+    }
+
+    public static bool PromptSecret(IWin32Window owner, string title, string message, string currentVal, string helpUrl, string helpLabel, out string result) {
+        result = currentVal ?? "";
+        using (var f = BaseForm(title, 540, 260)) {
+            var lbl = T.Lbl(message, 13, T.Muted);
+            lbl.SetBounds(T.P(22), T.P(16), T.P(496), T.P(58));
+
+            var txt = new TextBox {
+                Text = currentVal ?? "",
+                UseSystemPasswordChar = true,
+                BackColor = T.Card,
+                ForeColor = T.Text,
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = T.Mono(13)
+            };
+            txt.SetBounds(T.P(22), T.P(84), T.P(496), T.P(28));
+
+            var chkShow = new CheckBox {
+                Text = "Show key",
+                ForeColor = T.Muted,
+                BackColor = T.Bg,
+                Font = T.F(12),
+                AutoSize = true
+            };
+            chkShow.Location = new Point(T.P(22), T.P(122));
+            chkShow.CheckedChanged += (s, e) => { txt.UseSystemPasswordChar = !chkShow.Checked; };
+
+            var btnHelp = new Btn(helpLabel, () => { try { Win.OpenUrlSafe(helpUrl); } catch { } });
+            btnHelp.Location = new Point(T.P(518) - btnHelp.Width, T.P(118));
+
+            var bar = new Panel { Dock = DockStyle.Bottom, Height = T.P(58), BackColor = T.Side };
+            bool saved = false;
+            string captured = currentVal ?? "";
+            var btnSave = new Btn("Save", () => { captured = txt.Text.Trim(); saved = true; f.Close(); }, T.Good);
+            var btnCancel = new Btn("Cancel", () => f.Close());
+            var btnClear = new Btn("Clear key", () => { captured = ""; saved = true; f.Close(); }, T.Bad);
+            btnSave.Location = new Point(T.P(518) - btnSave.Width, T.P(12));
+            btnCancel.Location = new Point(btnSave.Left - btnCancel.Width - T.P(8), T.P(12));
+            btnClear.Location = new Point(T.P(22), T.P(12));
+            bar.Controls.Add(btnClear);
+            bar.Controls.Add(btnCancel);
+            bar.Controls.Add(btnSave);
+
+            f.Controls.Add(lbl);
+            f.Controls.Add(txt);
+            f.Controls.Add(chkShow);
+            f.Controls.Add(btnHelp);
+            f.Controls.Add(bar);
+            f.AcceptButton = btnSave;
+            f.CancelButton = btnCancel;
+            f.ShowDialog(owner);
+            result = captured;
+            return saved;
         }
     }
 
@@ -484,13 +542,13 @@ class Main : Form {
     Label bTitle, bSub, updTitle;
     Btn bFix, bCut, bUpdateNow, bUpdateNotes, sideUpdateBtn;
     Tile tAv, tFw, tPorts;
-    SwitchRow sGuard, sStop, sKeep, sIn, sAuto, sUpdates;
+    SwitchRow sGuard, sStop, sKeep, sIn, sAuto, sUpdates, sThreatWatch;
     Color shield = T.Muted;
     bool shieldOk, updating;
 
     // Decoys & Rules
     string rulesTab = "decoys";
-    Btn segDecoy, segBrowser, segTrust, segBlocked;
+    Btn segDecoy, segBrowser, segTrust, segBlocked, segVault;
     Label rulesNote;
     Grid gRules;
     FlowLayoutPanel rulesActions;
@@ -508,7 +566,7 @@ class Main : Form {
 
     // Security Audit (on-demand — zero background cost)
     string auditTab = "ext";
-    Btn segExt, segExcl, segHosts, bAuditAction, bAuditTrust, bAuditOpen, bAuditRefresh;
+    Btn segExt, segExcl, segHosts, segThreats, bAuditAction, bAuditTrust, bAuditStop, bAuditBlock, bAuditOpen, bAuditRefresh;
     Label auditNote;
     Grid gAudit;
     ToolStripMenuItem trayCutItem;
@@ -525,7 +583,7 @@ class Main : Form {
     Grid gThreat;
     Label scanNote;
     TextBox scanOutput;
-    Btn btnCancelScan;
+    Btn btnCancelScan, btnVtKey;
     bool scanning;
     CancellationTokenSource scanCts;
 
@@ -822,6 +880,10 @@ class Main : Form {
             en.SetAutoCheckUpdates(on);
             ShowState();
         });
+        sThreatWatch = new SwitchRow("Miner & hacker watch", "Alerts on crypto miners, remote-control tools, reverse tunnels, RDP changes, and attack shells (low CPU)", on => {
+            en.SetThreatWatch(on);
+            ShowState();
+        });
 
         updateBar = new Panel { Dock = DockStyle.Top, Height = T.P(52), BackColor = Color.FromArgb(0x1B, 0x2E, 0x27), Visible = false };
         updTitle = T.Lbl("Update available", 14, T.Good, true);
@@ -830,7 +892,7 @@ class Main : Form {
         updateBar.Controls.AddRange(new Control[] { updTitle, bUpdateNow, bUpdateNotes });
         updateBar.Layout += (s, e) => LayoutUpdateBar();
 
-        Stack(p, banner, new Panel { Dock = DockStyle.Top, Height = T.P(8) }, updateBar, tiles, new Panel { Dock = DockStyle.Top, Height = T.P(12) }, sGuard, sStop, sKeep, sIn, sAuto, sUpdates);
+        Stack(p, banner, new Panel { Dock = DockStyle.Top, Height = T.P(8) }, updateBar, tiles, new Panel { Dock = DockStyle.Top, Height = T.P(12) }, sGuard, sStop, sKeep, sIn, sThreatWatch, sAuto, sUpdates);
         return p;
     }
 
@@ -991,6 +1053,7 @@ class Main : Form {
         sIn.Sw.Checked = en.BlockInbound;
         sAuto.Sw.Checked = en.AutoStart;
         sUpdates.Sw.Checked = en.AutoCheckUpdates;
+        sThreatWatch.Sw.Checked = en.ThreatWatch;
 
         ReleaseInfo upd = en.AvailableUpdate;
         bool hasUpd = upd != null && upd.IsNewer;
@@ -1026,6 +1089,7 @@ class Main : Form {
         segBrowser = new Btn("Browser files", () => { rulesTab = "browsers"; LoadRules(); });
         segTrust = new Btn("Trusted apps", () => { rulesTab = "trusted"; LoadRules(); });
         segBlocked = new Btn("Blocked apps", () => { rulesTab = "blocked"; LoadRules(); });
+        segVault = new Btn("Quarantine", () => { rulesTab = "quarantine"; LoadRules(); });
         rulesNote = T.Lbl("", 13, T.Muted);
         rulesNote.Dock = DockStyle.Top;
         rulesNote.Height = T.P(26);
@@ -1033,8 +1097,20 @@ class Main : Form {
         gRules = new Grid("Status / Family", 22, "Item / Path", 78);
         bRuleAdd = new Btn("Add...", RuleAdd);
         bRuleRemove = new Btn("Remove", RuleRemove);
-        bRuleRepair = new Btn("Repair / Rescan", () => Work("Checking and repairing audit rules...", en.RepairGuard, LoadRules));
+        bRuleRepair = new Btn("Repair / Rescan", RuleRepairOrRestore);
         bRuleOpen = new Btn("Show file", () => {
+            if (rulesTab == "quarantine") {
+                var q = gRules.Picked as QuarantineItem;
+                if (q == null) { Say("Select a quarantined file first.", T.Warn); return; }
+                string body = "Original Path: " + q.OriginalPath
+                    + "\r\nQuarantined:   " + q.Time.ToString("yyyy-MM-dd HH:mm:ss")
+                    + "\r\nReason:        " + q.Reason
+                    + "\r\nSize:          " + q.Size.ToString("N0") + " bytes"
+                    + "\r\nSHA-256:       " + q.Sha256
+                    + "\r\nVault File:    " + q.VaultFile;
+                DarkDialog.ShowDetails(this, "Quarantine Item Details", body, q.Sha256);
+                return;
+            }
             string path = SelectedRulePath();
             if (string.IsNullOrEmpty(path)) Say("Select a row first.", T.Warn);
             else ShowFile(path);
@@ -1045,8 +1121,24 @@ class Main : Form {
         rulesActions.Padding = new Padding(0, T.P(10), 0, 0);
         rulesActions.Height = T.P(54);
 
-        Stack(p, Bar(segDecoy, segBrowser, segTrust, segBlocked), rulesNote, rulesActions, gRules);
+        Stack(p, Bar(segDecoy, segBrowser, segTrust, segBlocked, segVault), rulesNote, rulesActions, gRules);
         return p;
+    }
+
+    void RuleRepairOrRestore() {
+        if (rulesTab == "blocked") {
+            if (Ask("Remove ALL DecoyGuard firewall blocks?", "Unblock all", "Cancel", true))
+                Work("Unblocking all...", en.UnblockAll, LoadRules);
+            return;
+        }
+        if (rulesTab == "quarantine") {
+            var q = gRules.Picked as QuarantineItem;
+            if (q == null) { Say("Select a quarantined file first.", T.Warn); return; }
+            if (Ask("Restore this file back to its original folder?\n\n" + q.OriginalPath + "\n\nOnly restore files you trust!", "Restore", "Cancel", true))
+                Work("Restoring file...", () => en.RestoreQuarantined(q), LoadRules);
+            return;
+        }
+        Work("Checking and repairing audit rules...", en.RepairGuard, LoadRules);
     }
 
     string SelectedRulePath() {
@@ -1066,17 +1158,28 @@ class Main : Form {
         StyleSeg(segBrowser, rulesTab == "browsers");
         StyleSeg(segTrust, rulesTab == "trusted");
         StyleSeg(segBlocked, rulesTab == "blocked");
+        StyleSeg(segVault, rulesTab == "quarantine");
 
         bRuleAdd.Visible = (rulesTab == "decoys" || rulesTab == "trusted");
         bRuleAdd.Text = rulesTab == "decoys" ? "Add decoy file" : "Trust an app";
         bRuleAdd.Width = TextRenderer.MeasureText(bRuleAdd.Text, bRuleAdd.Font).Width + T.P(26);
         bRuleRemove.Visible = (rulesTab != "browsers");
-        bRuleRemove.Text = rulesTab == "blocked" ? "Unblock selected" : rulesTab == "trusted" ? "Remove trust" : "Remove decoy";
+        bRuleRemove.Text = rulesTab == "blocked" ? "Unblock selected" : rulesTab == "trusted" ? "Remove trust" : rulesTab == "quarantine" ? "Delete forever" : "Remove decoy";
         bRuleRemove.Width = TextRenderer.MeasureText(bRuleRemove.Text, bRuleRemove.Font).Width + T.P(26);
-        bRuleRepair.Text = rulesTab == "blocked" ? "Unblock all" : "Repair / Rescan";
+        bRuleRepair.Text = rulesTab == "blocked" ? "Unblock all" : rulesTab == "quarantine" ? "Restore file" : "Repair / Rescan";
         bRuleRepair.Width = TextRenderer.MeasureText(bRuleRepair.Text, bRuleRepair.Font).Width + T.P(26);
+        bRuleOpen.Text = rulesTab == "quarantine" ? "Details" : "Show file";
+        bRuleOpen.Width = TextRenderer.MeasureText(bRuleOpen.Text, bRuleOpen.Font).Width + T.P(26);
 
-        if (rulesTab == "decoys") {
+        if (rulesTab == "quarantine") {
+            var list = new List<QuarantineItem>();
+            Work("Reading Quarantine Vault...", () => { list = en.GetQuarantined(); }, () => {
+                rulesNote.Text = list.Count == 0
+                    ? "Quarantine Vault is empty."
+                    : (list.Count + " neutralized file(s) locked in Admin-only Quarantine Vault (.dgq cannot execute).");
+                gRules.Fill(list, q => new[] { q.Time.ToString("d MMM, HH:mm"), q.OriginalPath + " — " + q.Reason }, q => q.Id, q => T.Bad);
+            });
+        } else if (rulesTab == "decoys") {
             var list = new List<DecoyStatus>();
             Work("Checking decoy files...", () => { list = en.GetDecoyStatuses(); }, () => {
                 rulesNote.Text = list.Count + " decoy file(s) configured. Custom files are never deleted automatically on uninstall.";
@@ -1126,7 +1229,25 @@ class Main : Form {
             string p = gRules.Picked as string;
             if (p == null) { Say("Select a blocked app first.", T.Warn); return; }
             Work("Unblocking...", () => en.Unblock(p), LoadRules);
+        } else if (rulesTab == "quarantine") {
+            var q = gRules.Picked as QuarantineItem;
+            if (q == null) { Say("Select a quarantined file first.", T.Warn); return; }
+            if (Ask("Permanently delete this quarantined file?\n\n" + q.OriginalPath, "Delete forever", "Cancel", true))
+                Work("Deleting...", () => en.DeleteQuarantined(q), LoadRules);
         }
+    }
+
+    void ConfirmQuarantine(string path, string reason, int pidToKill, Action after = null) {
+        if (string.IsNullOrEmpty(path)) { Say("No file path available.", T.Warn); return; }
+        if (!Logic.CanQuarantine(path, Win.CheckSignature(path), en.F, Win.Me, false)) {
+            Say("Protected Windows or DecoyGuard file cannot be quarantined.", T.Warn);
+            return;
+        }
+        if (!Ask("Move this file into the locked Quarantine Vault?\n\n" + path + "\n\nIt will be neutralized so Windows cannot run it. You can restore or delete it later in Decoys & Rules > Quarantine.", "Quarantine", "Cancel", true)) return;
+        Work("Quarantining file...", () => {
+            en.Quarantine(path, reason, pidToKill);
+            Post(() => Say("Moved to Quarantine Vault.", T.Good));
+        }, after);
     }
 
     // ---- Network ----
@@ -1157,6 +1278,7 @@ class Main : Form {
         menu.Items.Add("Block internet", null, (s, e) => NetAct("Block this program from the internet?", n => en.Block(n.R.Path)));
         menu.Items.Add("Unblock", null, (s, e) => NetAct(null, n => en.Unblock(n.R.Path)));
         menu.Items.Add("Close program", null, (s, e) => NetAct("Close this program? Unsaved work in it is lost.", n => en.KillProgram(n.R.Pid, n.R.Path)));
+        menu.Items.Add("Quarantine file", null, (s, e) => { var n = gNet.Picked as NetItem; if (n != null) ConfirmQuarantine(n.R.Path, "Quarantined from Network tab", n.R.Pid, LoadNet); });
         gNet.ContextMenuStrip = menu;
 
         btnClearHist = new Btn("Clear history", () => { en.ClearRecentConnections(); LoadNet(); });
@@ -1479,8 +1601,9 @@ class Main : Form {
 
     // ---- Security Audit (on-demand only — zero idle CPU cost) ----
     Panel BuildAudit() {
-        var p = Page("Security Audit", "On-demand checks for browser extensions, Defender exclusions, and hosts file overrides.");
+        var p = Page("Security Audit", "On-demand checks for browser extensions, miners, remote-control tools, Defender exclusions, and hosts.");
         segExt = new Btn("Browser extensions", () => { auditTab = "ext"; LoadAudit(); });
+        segThreats = new Btn("Miners & Remote", () => { auditTab = "threats"; LoadAudit(); });
         segExcl = new Btn("Defender exclusions", () => { auditTab = "excl"; LoadAudit(); });
         segHosts = new Btn("hosts file", () => { auditTab = "hosts"; LoadAudit(); });
 
@@ -1494,47 +1617,105 @@ class Main : Form {
 
         bAuditAction = new Btn("Details", AuditInspect);
         bAuditTrust = new Btn("Mark as known", AuditToggleKnown, T.Good);
+        bAuditStop = new Btn("Stop process", AuditStopThreat, T.Bad);
+        bAuditBlock = new Btn("Quarantine", AuditQuarantineThreat);
         bAuditOpen = new Btn("Open folder", AuditOpen);
         bAuditRefresh = new Btn("Rescan", LoadAudit);
 
-        var act = Bar(bAuditAction, bAuditTrust, bAuditOpen, bAuditRefresh);
+        var act = Bar(bAuditAction, bAuditTrust, bAuditStop, bAuditBlock, bAuditOpen, bAuditRefresh);
         act.Dock = DockStyle.Bottom;
         act.Padding = new Padding(0, T.P(10), 0, 0);
         act.Height = T.P(54);
 
-        Stack(p, Bar(segExt, segExcl, segHosts), auditNote, act, gAudit);
+        Stack(p, Bar(segExt, segThreats, segExcl, segHosts), auditNote, act, gAudit);
         UpdateAuditButtons();
         return p;
     }
 
     void UpdateAuditButtons() {
         bool isExtTab = (auditTab == "ext");
-        bAuditTrust.Visible = isExtTab;
-        if (!isExtTab) return;
-        var ext = gAudit.Picked as BrowserExtension;
-        if (ext == null) {
-            bAuditTrust.Enabled = false;
-            bAuditTrust.Text = "Mark as known";
-        } else {
-            bool known = en.IsKnownExtension(ext.Key);
-            bAuditTrust.Enabled = true;
-            bAuditTrust.Text = known ? "Unmark known" : "Mark as known";
-            bAuditTrust.BackColor = known ? T.Raised : T.Good;
-            bAuditTrust.ForeColor = known ? T.Text : T.Side;
+        bool isThreatTab = (auditTab == "threats");
+        bAuditTrust.Visible = isExtTab || isThreatTab;
+        bAuditStop.Visible = isThreatTab;
+        bAuditBlock.Visible = isThreatTab;
+
+        if (isExtTab) {
+            var ext = gAudit.Picked as BrowserExtension;
+            if (ext == null) {
+                bAuditTrust.Enabled = false;
+                bAuditTrust.Text = "Mark as known";
+            } else {
+                bool known = en.IsKnownExtension(ext.Key);
+                bAuditTrust.Enabled = true;
+                bAuditTrust.Text = known ? "Unmark known" : "Mark as known";
+                bAuditTrust.BackColor = known ? T.Raised : T.Good;
+                bAuditTrust.ForeColor = known ? T.Text : T.Side;
+            }
+            bAuditTrust.Width = TextRenderer.MeasureText(bAuditTrust.Text, bAuditTrust.Font).Width + T.P(26);
+        } else if (isThreatTab) {
+            var th = gAudit.Picked as LiveThreat;
+            bool hasProc = (th != null && th.Pid > 4 && !string.IsNullOrEmpty(th.Path));
+            bAuditTrust.Enabled = hasProc;
+            bAuditTrust.Text = "Trust app";
+            bAuditTrust.BackColor = T.Good;
+            bAuditTrust.ForeColor = T.Side;
+            bAuditTrust.Width = TextRenderer.MeasureText(bAuditTrust.Text, bAuditTrust.Font).Width + T.P(26);
+            bAuditStop.Enabled = hasProc;
+            bAuditBlock.Enabled = hasProc;
         }
-        bAuditTrust.Width = TextRenderer.MeasureText(bAuditTrust.Text, bAuditTrust.Font).Width + T.P(26);
     }
 
     void AuditToggleKnown() {
+        if (auditTab == "threats") {
+            var th = gAudit.Picked as LiveThreat;
+            if (th == null || string.IsNullOrEmpty(th.Path)) { Say("Select a running process first.", T.Warn); return; }
+            if (Ask("Trust this program so Miner & hacker watch stops alerting on it?\n\n" + th.Path))
+                Work("Saving...", () => en.Trust(th.Path), LoadAudit);
+            return;
+        }
         var ext = gAudit.Picked as BrowserExtension;
         if (ext == null) { Say("Select an extension first.", T.Warn); return; }
         bool next = !en.IsKnownExtension(ext.Key);
         Work(next ? "Saving..." : "Removing...", () => en.MarkExtensionKnown(ext.Key, ext.Name, next), LoadAudit);
     }
 
+    void AuditStopThreat() {
+        var th = gAudit.Picked as LiveThreat;
+        if (th == null || th.Pid <= 4) { Say("Select a running process first.", T.Warn); return; }
+        if (!string.IsNullOrEmpty(th.Path) && Logic.IsCritical(th.Path, en.F)) { Say("Windows needs this process.", T.Warn); return; }
+        if (Ask("Stop '" + th.Name + "' (PID " + th.Pid + ")?\n\nUnsaved work in it is lost.", "Stop process", "Cancel", true))
+            Work("Stopping process...", () => en.KillProgram(th.Pid, th.Path), LoadAudit);
+    }
+
+    void AuditQuarantineThreat() {
+        var th = gAudit.Picked as LiveThreat;
+        if (th == null || string.IsNullOrEmpty(th.Path)) { Say("Select a running process first.", T.Warn); return; }
+        ConfirmQuarantine(th.Path, "Quarantined from Miners & Remote (" + th.Category + ")", th.Pid, LoadAudit);
+    }
+
+    void AuditBlockThreat() {
+        var th = gAudit.Picked as LiveThreat;
+        if (th == null || string.IsNullOrEmpty(th.Path)) { Say("Select a running process first.", T.Warn); return; }
+        if (Logic.IsCritical(th.Path, en.F) || Logic.IsWindowsSystemBin(th.Path, en.F)) { Say("Cannot block a Windows system binary here.", T.Warn); return; }
+        if (Ask("Block '" + th.Name + "' from the internet?\n\n" + th.Path, "Block", "Cancel", true))
+            Work("Blocking...", () => en.Block(th.Path), LoadAudit);
+    }
+
     void AuditInspect() {
         object pick = gAudit.Picked;
-        if (pick is BrowserExtension) {
+        if (pick is LiveThreat) {
+            var th = (LiveThreat)pick;
+            string sha = (!string.IsNullOrEmpty(th.Path) && File.Exists(th.Path)) ? Win.Sha256(th.Path) : "";
+            string body = "Category:  " + th.Category
+                + "\r\nSeverity:  " + th.Severity
+                + "\r\nName:      " + th.Name + (th.Pid > 0 ? " (PID " + th.Pid + ")" : "")
+                + (th.CpuPct > 0 ? "\r\nCPU:       " + th.CpuPct + "%" : "")
+                + "\r\nDetail:    " + th.Detail
+                + (th.Path != "" ? "\r\nPath:      " + th.Path : "")
+                + (th.CommandLine != "" ? "\r\nCommand:   " + th.CommandLine : "")
+                + (sha != "" ? "\r\nSHA-256:   " + sha : "");
+            DarkDialog.ShowDetails(this, "Live Threat Details", body, sha);
+        } else if (pick is BrowserExtension) {
             var e = (BrowserExtension)pick;
             string body = "Extension:  " + e.Name
                 + "\r\nID:         " + e.Id
@@ -1566,6 +1747,11 @@ class Main : Form {
             var e = gAudit.Picked as BrowserExtension;
             if (e != null && Directory.Exists(e.FolderPath)) Win.OpenExplorerSelect(Path.Combine(e.FolderPath, "manifest.json"));
             else Say("Select an extension first.", T.Warn);
+        } else if (auditTab == "threats") {
+            var th = gAudit.Picked as LiveThreat;
+            if (th != null && th.Category == "RDP") Process.Start("ms-settings:remotedesktop");
+            else if (th != null && !string.IsNullOrEmpty(th.Path)) ShowFile(th.Path);
+            else Say("Select an item first.", T.Warn);
         } else if (auditTab == "excl") {
             Process.Start("windowsdefender://exclusions/");
         } else {
@@ -1575,11 +1761,41 @@ class Main : Form {
 
     void LoadAudit() {
         StyleSeg(segExt, auditTab == "ext");
+        StyleSeg(segThreats, auditTab == "threats");
         StyleSeg(segExcl, auditTab == "excl");
         StyleSeg(segHosts, auditTab == "hosts");
 
-        bAuditOpen.Text = auditTab == "ext" ? "Open folder" : auditTab == "excl" ? "Windows Security" : "Show hosts file";
+        bAuditOpen.Text = auditTab == "ext" ? "Open folder" : auditTab == "threats" ? "Show file" : auditTab == "excl" ? "Windows Security" : "Show hosts file";
         bAuditOpen.Width = TextRenderer.MeasureText(bAuditOpen.Text, bAuditOpen.Font).Width + T.P(26);
+
+        if (auditTab == "threats") {
+            var list = new List<LiveThreat>();
+            Work("Checking miners, remote tools, and shells...", () => {
+                var dns = Win.GetLocalDnsMap();
+                var trust = en.GetTrusted();
+                list = Win.ScanLiveThreats(dns, trust);
+                var seenKeys = new HashSet<string>(list.Select(x => x.Key), StringComparer.OrdinalIgnoreCase);
+                foreach (LiveThreat hc in en.GetActiveHighCpuSuspects()) {
+                    if (!string.IsNullOrEmpty(hc.Path) && trust.Contains(hc.Path, StringComparer.OrdinalIgnoreCase)) continue;
+                    if (seenKeys.Add(hc.Key)) list.Add(hc);
+                }
+            }, () => {
+                int hi = list.Count(x => x.Severity == "High");
+                if (list.Count == 0) {
+                    auditNote.Text = "No crypto miners, remote-control tools, or suspicious shells found right now.";
+                    auditNote.ForeColor = T.Good;
+                } else {
+                    auditNote.Text = list.Count + " item(s) found (" + hi + " high). Click Trust app for legit tools like AnyDesk or Parsec.";
+                    auditNote.ForeColor = hi > 0 ? T.Bad : T.Warn;
+                }
+                gAudit.Fill(list,
+                    x => new[] { x.Severity, x.Category, x.Name + (x.Pid > 0 ? " (PID " + x.Pid + ")" : ""), x.Detail },
+                    x => x.Key,
+                    x => x.Severity == "High" ? T.Bad : T.Warn);
+                UpdateAuditButtons();
+            });
+            return;
+        }
 
         if (auditTab == "ext") {
             var list = new List<BrowserExtension>();
@@ -1639,8 +1855,17 @@ class Main : Form {
 
     // ---- Scan ----
     Panel BuildScan() {
-        var p = Page("Scan", "Uses Microsoft Defender (MpCmdRun.exe) with live output and cancellation.");
-        scanNote = T.Lbl("Ready to scan.", 14, T.Text);
+        var p = Page("Scan", "Check any file before opening it (Signature + Defender + optional VirusTotal), or run a full Defender scan.");
+        p.AllowDrop = true;
+        p.DragEnter += (s, e) => {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
+        };
+        p.DragDrop += (s, e) => {
+            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (files != null && files.Length > 0 && File.Exists(files[0])) CheckSingleFile(files[0]);
+        };
+
+        scanNote = T.Lbl("Ready to scan. Drag & drop a file here or click Check a file.", 14, T.Text);
         scanNote.Dock = DockStyle.Top;
         scanNote.Height = T.P(30);
 
@@ -1661,8 +1886,15 @@ class Main : Form {
         btnCancelScan = new Btn("Cancel scan", () => { if (scanCts != null) scanCts.Cancel(); }, T.Bad);
         btnCancelScan.Enabled = false;
 
+        btnVtKey = new Btn(en.HasVtKey ? "VT key: Set" : "VirusTotal key", ConfigureVtKey);
+
         var bar = Bar(
-            new Btn("Quick scan", () => Scan("Quick scan", "-Scan -ScanType 1"), T.Good),
+            new Btn("Check a file", () => {
+                using (var d = new OpenFileDialog { Title = "Choose a downloaded file to check before opening" }) {
+                    if (d.ShowDialog(this) == DialogResult.OK) CheckSingleFile(d.FileName);
+                }
+            }, T.Good),
+            new Btn("Quick scan", () => Scan("Quick scan", "-Scan -ScanType 1")),
             new Btn("Full scan", () => Scan("Full scan", "-Scan -ScanType 2")),
             new Btn("Scan folder", () => {
                 using (var d = new FolderBrowserDialog { Description = "Choose a folder to scan" }) {
@@ -1673,6 +1905,7 @@ class Main : Form {
                 }
             }),
             new Btn("Update Defender", () => Scan("Update", "-SignatureUpdate")),
+            btnVtKey,
             new Btn("Offline scan", () => {
                 if (Ask("An offline scan restarts this PC immediately and takes ~15 minutes.\n\nSave your work first.", "Restart & scan", "Cancel", true)) {
                     Work("Starting offline scan...", () => { if (Win.OfflineScan() != 0) throw new Exception("Windows refused to start the offline scan."); });
@@ -1681,10 +1914,81 @@ class Main : Form {
             new Btn("Windows Security", () => Process.Start("windowsdefender:")),
             btnCancelScan
         );
-        bar.Height = T.P(52);
+        bar.Height = T.P(84);
 
         Stack(p, bar, scanNote, scanOutput, new Panel { Dock = DockStyle.Bottom, Height = T.P(10) }, gThreat);
         return p;
+    }
+
+    void ConfigureVtKey() {
+        string next;
+        string msg = "Paste your free VirusTotal API key for live in-app scores (like 0/72 Clean or 14/72 MALICIOUS).\n\nDecoyGuard only sends the file's SHA-256 hash — it NEVER uploads your files. Saved only in Admin-only settings.";
+        if (DarkDialog.PromptSecret(this, "VirusTotal API Key (Optional)", msg, en.GetVtApiKey(), "https://www.virustotal.com/gui/my-apikey", "Get free API key", out next)) {
+            Work("Saving setting...", () => en.SetVtApiKey(next), () => {
+                btnVtKey.Text = en.HasVtKey ? "VT key: Set" : "VirusTotal key";
+                btnVtKey.Width = TextRenderer.MeasureText(btnVtKey.Text, btnVtKey.Font).Width + T.P(26);
+                Say(en.HasVtKey ? "VirusTotal API key saved." : "VirusTotal API key cleared.", T.Good);
+            });
+        }
+    }
+
+    void CheckSingleFile(string path) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) { Say("File not found.", T.Warn); return; }
+        Work("Checking " + Path.GetFileName(path) + "...", () => {
+            var fi = new FileInfo(path);
+            SigInfo sig = Win.CheckSignature(path);
+            bool odd;
+            string sigText = Logic.Describe(path, sig, en.F, out odd);
+            string sha = Win.Sha256(path);
+
+            string defText = "Unavailable";
+            bool defThreat = false;
+            try {
+                int code = Win.Scan("-Scan -ScanType 3 -File \"" + path + "\"");
+                if (code == 0) defText = "Clean (no threat found)";
+                else if (code == 2) { defText = "THREAT FOUND!"; defThreat = true; }
+                else defText = "Exited with code " + code;
+            } catch (Exception x) {
+                defText = "Could not run (" + x.Message + ")";
+            }
+
+            string vtText;
+            bool vtThreat = false;
+            if (en.HasVtKey && Logic.IsValidSha256(sha)) {
+                try {
+                    VtResult vt = Win.LookupVirusTotal(sha, en.GetVtApiKey());
+                    vtText = vt.Summary;
+                    vtThreat = vt.Malicious > 0;
+                } catch (Exception x) {
+                    vtText = "Lookup failed: " + x.Message;
+                }
+            } else {
+                vtText = "No API key set (click VirusTotal below to view in browser)";
+            }
+
+            bool badSig = (sig.Status == SigStatus.Revoked || sig.Status == SigStatus.Invalid);
+            string verdict = (defThreat || vtThreat || badSig)
+                ? "DANGEROUS — do NOT run this file!"
+                : odd ? "CAUTION — unsigned file, check VirusTotal before opening."
+                : "No threat detected by these checks.";
+
+            string body = "Verdict:    " + verdict
+                + "\r\nFile:       " + path
+                + "\r\nSize:       " + fi.Length.ToString("N0") + " bytes"
+                + "\r\nSignature:  " + sigText
+                + "\r\nDefender:   " + defText
+                + "\r\nVirusTotal: " + vtText
+                + "\r\nSHA-256:    " + (sha == "" ? "Unavailable" : sha);
+
+            en.Log((defThreat || vtThreat || badSig) ? "Alert" : "Info", path,
+                "Checked file: " + (defThreat ? "Defender THREAT" : "Defender OK") + " | VT: " + vtText);
+
+            Action qAction = null;
+            if (Logic.CanQuarantine(path, sig, en.F, Win.Me, false)) {
+                qAction = () => ConfirmQuarantine(path, (defThreat || vtThreat) ? "Flagged by File Checker" : "Quarantined from File Checker", 0);
+            }
+            Post(() => DarkDialog.ShowDetails(this, "File Check: " + Path.GetFileName(path), body, sha, qAction));
+        });
     }
 
     void AppendScanLine(string line) {
@@ -1792,6 +2096,7 @@ class Main : Form {
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Trust program", null, (s, e) => { string x = prog(); if (x != null && Ask("Always allow this program to access watched files?\n\n" + x)) Work("Saving...", () => en.Trust(x)); });
         menu.Items.Add("Unblock program", null, (s, e) => { string x = prog(); if (x != null) Work("Unblocking...", () => en.Unblock(x)); });
+        menu.Items.Add("Quarantine file", null, (s, e) => { string x = prog(); if (x != null) ConfirmQuarantine(x, "Quarantined from Activity tab", 0); });
         gLog.ContextMenuStrip = menu;
 
         Stack(p, Bar(

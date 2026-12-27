@@ -44,10 +44,14 @@ public class Engine {
     readonly object logGate = new object();
     readonly Dictionary<string, DateTime> recent = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<int, Tuple<string, string>> pidPathCache = new Dictionary<int, Tuple<string, string>>();
+    readonly Dictionary<int, Tuple<long, DateTime>> cpuState = new Dictionary<int, Tuple<long, DateTime>>();
+    readonly Dictionary<int, int> highCpuStrikes = new Dictionary<int, int>();
+    readonly HashSet<string> alertedThreats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, ConnRecord> connHistory = new Dictionary<string, ConnRecord>(StringComparer.OrdinalIgnoreCase);
     Dictionary<string, string> dnsCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     DateTime lastDnsRefresh = DateTime.MinValue;
     string lastHostsStamp = "";
+    bool rdpWasOn;
     readonly string dir, settingsFile, logFile, oldLogFile, auditFile, auditCheckFile;
     public readonly Folders F = Win.Folders();
 
@@ -72,6 +76,7 @@ public class Engine {
     List<string> knownExtensions = new List<string>();
     List<string> cutAdapters = new List<string>();
     string inboundBefore = "";
+    string vtApiKey = "";
 
     public volatile bool GuardOn;
     public volatile bool StopMode;
@@ -79,6 +84,7 @@ public class Engine {
     public volatile bool BlockInbound;
     public volatile bool AutoStart;
     public volatile bool AutoCheckUpdates = true;
+    public volatile bool ThreatWatch = true;
 
     // Live status
     public volatile DefenderInfo Av = new DefenderInfo();
@@ -91,6 +97,7 @@ public class Engine {
     public volatile string UpdateStatus = "";
 
     public string StateDir { get { return dir; } }
+    public string QuarantineDir { get { return Path.Combine(dir, "Quarantine"); } }
     public string LogFile { get { return logFile; } }
     public bool Watching { get { lock (gate) { return watcher != null; } } }
     public int BrowserFileCount { get { lock (gate) { return browserFiles.Count; } } }
@@ -112,6 +119,16 @@ public class Engine {
                 }).ToList();
         }
     }
+    public bool HasVtKey { get { lock (gate) { return !string.IsNullOrEmpty(vtApiKey); } } }
+    public string GetVtApiKey() { lock (gate) { return vtApiKey; } }
+    public void SetVtApiKey(string key) {
+        string cleaned = (key ?? "").Trim();
+        lock (gate) { vtApiKey = cleaned; }
+        Save();
+        // Never log the API key value itself.
+        Log("Info", "", cleaned.Length > 0 ? "VirusTotal API key saved." : "VirusTotal API key cleared.");
+    }
+
     public List<string> GetKnownExtensions() { lock (gate) { return new List<string>(knownExtensions); } }
     public bool IsKnownExtension(string key) {
         if (string.IsNullOrEmpty(key)) return false;
@@ -130,6 +147,14 @@ public class Engine {
         Log("Info", "", (known ? "Marked extension as known: " : "Unmarked known extension: ") + (string.IsNullOrEmpty(displayName) ? key : displayName));
     }
     public void ClearRecentConnections() { lock (gate) { connHistory.Clear(); } }
+    public Dictionary<string, string> GetDnsCacheSnapshot() {
+        lock (gate) { return new Dictionary<string, string>(dnsCache, StringComparer.OrdinalIgnoreCase); }
+    }
+    public List<LiveThreat> GetActiveHighCpuSuspects() {
+        lock (gate) {
+            return Win.SampleHighCpuProcesses(cpuState, 40.0);
+        }
+    }
     public string GetCachedDnsDomain(string ip) {
         if (string.IsNullOrEmpty(ip)) return "";
         lock (gate) {
@@ -192,7 +217,9 @@ public class Engine {
             KeepOn = s("keep") == "1";
             BlockInbound = s("inbound") == "1";
             AutoCheckUpdates = s("updates") != "0";
+            ThreatWatch = s("threatWatch") != "0";
             inboundBefore = s("inboundBefore");
+            vtApiKey = s("vtKey").Trim();
         }
     }
 
@@ -209,7 +236,9 @@ public class Engine {
                 "keep=" + b(KeepOn),
                 "inbound=" + b(BlockInbound),
                 "updates=" + b(AutoCheckUpdates),
+                "threatWatch=" + b(ThreatWatch),
                 "inboundBefore=" + CleanTab(inboundBefore),
+                "vtKey=" + CleanTab(vtApiKey),
                 "decoys=" + l(decoys),
                 "customDecoys=" + l(customDecoys),
                 "trusted=" + l(trusted),
@@ -289,6 +318,7 @@ public class Engine {
     void Loop() {
         Try("Startup check", () => { AutoStart = Win.AutoStartOn(); });
         lastHostsStamp = Win.GetHostsStamp();
+        rdpWasOn = Win.IsRdpEnabled();
         if (GuardOn) Try("Decoy guard", StartGuard);
         for (int tick = 0; !quit; tick++) {
             bool medium = tick % 6 == 0;   // every 60s
@@ -378,6 +408,33 @@ public class Engine {
                 var drop = connHistory.OrderBy(kv => kv.Value.LastSeen).Take(connHistory.Count - 200).Select(kv => kv.Key).ToList();
                 for (int i = 0; i < drop.Count; i++) connHistory.Remove(drop[i]);
             }
+            if (alertedThreats.Count > 512) alertedThreats.Clear();
+        }
+
+        // Fast-tier miner socket check (zero extra OS calls — piggybacks on sockets already fetched)
+        if (ThreatWatch) {
+            List<string> trustSnap = GetTrusted();
+            var trustSet = new HashSet<string>(trustSnap, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < outside.Count; i++) {
+                NetRow r = outside[i];
+                if (!string.IsNullOrEmpty(r.Path) && trustSet.Contains(r.Path)) continue;
+                string dom = GetCachedDnsDomain(r.Remote);
+                bool knownMiner = Logic.IsKnownMinerName(r.Name) || Logic.IsKnownMinerName(r.Path);
+                bool poolDom = Logic.IsMiningDomain(dom);
+                bool poolPort = Logic.IsMiningPort(r.RemotePort) && !Logic.IsWindowsSystemBin(r.Path, F);
+                if (!knownMiner && !poolDom && !poolPort) continue;
+                string aKey = "pool|" + r.Pid + "|" + r.Remote + "|" + r.RemotePort;
+                bool isNew;
+                lock (gate) { isNew = alertedThreats.Add(aKey); }
+                if (isNew) {
+                    string msg = knownMiner
+                        ? ("Known crypto-miner '" + r.Name + "' connected to " + r.Remote + ":" + r.RemotePort + ".")
+                        : poolDom
+                            ? ("Possible mining pool connection: '" + r.Name + "' → " + dom + " (" + r.Remote + ":" + r.RemotePort + ").")
+                            : ("'" + r.Name + "' connected to common mining port " + r.RemotePort + " (" + r.Remote + ").");
+                    Log("Alert", r.Path, msg);
+                }
+            }
         }
 
         if (medium) {
@@ -440,6 +497,64 @@ public class Engine {
 
             if (AutoCheckUpdates && (DateTime.Now - lastUpdateCheck).TotalHours >= 6) {
                 try { CheckForUpdates(false); } catch { }
+            }
+
+            // Medium-tier Miner & Hacker Watch (runs once per minute — near-zero CPU)
+            if (ThreatWatch) {
+                List<string> trustSnap = GetTrusted();
+                var trustSet = new HashSet<string>(trustSnap, StringComparer.OrdinalIgnoreCase);
+
+                List<LiveThreat> cpuHits;
+                lock (gate) { cpuHits = Win.SampleHighCpuProcesses(cpuState, 40.0); }
+                var activeHighPids = new HashSet<int>();
+                for (int i = 0; i < cpuHits.Count; i++) {
+                    LiveThreat t = cpuHits[i];
+                    if (!string.IsNullOrEmpty(t.Path) && trustSet.Contains(t.Path)) continue;
+                    if (t.Severity == "High") {
+                        string aKey = "miner|" + t.Pid + "|" + t.Name;
+                        bool isNew;
+                        lock (gate) { isNew = alertedThreats.Add(aKey); }
+                        if (isNew) Log("Alert", t.Path, t.Detail + " (PID " + t.Pid + ").");
+                    } else {
+                        activeHighPids.Add(t.Pid);
+                        int strikes;
+                        lock (gate) {
+                            highCpuStrikes.TryGetValue(t.Pid, out strikes);
+                            strikes++;
+                            highCpuStrikes[t.Pid] = strikes;
+                        }
+                        if (strikes >= 3) {
+                            string aKey = "highcpu|" + t.Pid;
+                            bool isNew;
+                            lock (gate) { isNew = alertedThreats.Add(aKey); }
+                            if (isNew) Log("Alert", t.Path, "Possible crypto miner: '" + t.Name + "' held " + t.CpuPct + "% CPU for 3+ min (unsigned).");
+                        }
+                    }
+                }
+                lock (gate) {
+                    var cool = highCpuStrikes.Keys.Where(pid => !activeHighPids.Contains(pid)).ToList();
+                    for (int i = 0; i < cool.Count; i++) highCpuStrikes.Remove(cool[i]);
+                }
+
+                foreach (LiveThreat rt in Win.FindRemoteTools()) {
+                    if (!string.IsNullOrEmpty(rt.Path) && trustSet.Contains(rt.Path)) continue;
+                    string aKey = "remote|" + rt.Name + "|" + rt.Pid;
+                    bool isNew;
+                    lock (gate) { isNew = alertedThreats.Add(aKey); }
+                    if (isNew) Log("Alert", rt.Path, rt.Detail + ": " + rt.Name + " (PID " + rt.Pid + ").");
+                }
+
+                foreach (LiveThreat sh in Win.FindSuspiciousShells()) {
+                    if (!string.IsNullOrEmpty(sh.Path) && trustSet.Contains(sh.Path)) continue;
+                    string aKey = "shell|" + sh.Pid;
+                    bool isNew;
+                    lock (gate) { isNew = alertedThreats.Add(aKey); }
+                    if (isNew) Log("Alert", sh.Path, "Suspicious shell command: " + sh.Name + " — " + sh.CommandLine);
+                }
+
+                bool rdpNow = Win.IsRdpEnabled();
+                if (rdpNow && !rdpWasOn) Log("Alert", "", "Windows Remote Desktop (RDP) was turned ON.");
+                rdpWasOn = rdpNow;
             }
         }
 
@@ -786,6 +901,15 @@ public class Engine {
         } else {
             try { Win.Block(e.ProgramPath); done += ", internet blocked"; }
             catch (Exception x) { done += ", BLOCK FAILED: " + (x.InnerException ?? x).Message; }
+
+            // Safe auto-quarantine: ONLY unsigned intruders outside Windows and Program Files.
+            if (Logic.CanQuarantine(e.ProgramPath, sig, F, Win.Me, true)) {
+                Thread.Sleep(200);
+                try {
+                    Win.QuarantineFile(e.ProgramPath, QuarantineDir, "Stop mode: touched " + fileName);
+                    done += ", quarantined";
+                } catch { }
+            }
         }
 
         row.Kind = "Stopped";
@@ -905,6 +1029,35 @@ public class Engine {
     }
     public void KillProgram(int pid, string p) { Log("Info", p, "Closed by user: " + Win.Kill(pid, p) + "."); }
 
+    // ---- Quarantine Vault ----
+    public List<QuarantineItem> GetQuarantined() { return Win.ListQuarantine(QuarantineDir); }
+
+    public QuarantineItem Quarantine(string path, string reason, int pidToKill = 0) {
+        if (pidToKill > 4) {
+            try { Win.Kill(pidToKill, path); } catch { }
+            Thread.Sleep(200);
+        }
+        if (!string.IsNullOrEmpty(path) && !Logic.IsWindowsSystemBin(path, F) && !Logic.Same(path, Win.Me)) {
+            try { Win.Block(path); } catch { }
+        }
+        QuarantineItem item = Win.QuarantineFile(path, QuarantineDir, reason);
+        Log("Stopped", item.OriginalPath, "Moved to Quarantine Vault (" + reason + ").");
+        Notify();
+        return item;
+    }
+
+    public void RestoreQuarantined(QuarantineItem item) {
+        Win.RestoreQuarantine(item);
+        Log("Info", item.OriginalPath, "Restored file from Quarantine Vault.");
+        Notify();
+    }
+
+    public void DeleteQuarantined(QuarantineItem item) {
+        Win.DeleteQuarantine(item);
+        Log("Info", item.OriginalPath, "Permanently deleted quarantined file.");
+        Notify();
+    }
+
     public void Cut() {
         List<string> ids = Win.CutInternet();
         if (ids.Count == 0) throw new Exception("No active network adapter could be turned off.");
@@ -1004,6 +1157,12 @@ public class Engine {
             lastUpdateCheck = DateTime.MinValue;
             Notify();
         }
+    }
+
+    public void SetThreatWatch(bool on) {
+        ThreatWatch = on;
+        Save();
+        Log("Info", "", on ? "Miner & hacker watch enabled." : "Miner & hacker watch disabled.");
     }
 
     public string ApplyAvailableUpdate(Action<int> onProgress) {

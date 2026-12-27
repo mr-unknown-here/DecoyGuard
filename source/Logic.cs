@@ -146,6 +146,79 @@ public class ConnRecord {
     public string Key { get { return Proto + "|" + Path + "|" + Program + "|" + Remote + "|" + RemotePort; } }
 }
 
+public class LiveThreat {
+    public string Category = "";
+    public string Severity = "High";
+    public string Name = "";
+    public string Path = "";
+    public string Detail = "";
+    public string CommandLine = "";
+    public int Pid;
+    public double CpuPct;
+    public string Key { get { return Category + "|" + Pid + "|" + Name + "|" + Path; } }
+}
+
+public class QuarantineItem {
+    public string Id = "";
+    public string OriginalPath = "";
+    public string Reason = "";
+    public string Sha256 = "";
+    public string VaultFile = "";
+    public string MetaFile = "";
+    public DateTime Time;
+    public long Size;
+    public int XorLen;
+}
+
+public class VtResult {
+    public bool Found;
+    public int Malicious;
+    public int Suspicious;
+    public int Undetected;
+    public int Harmless;
+    public string ThreatLabel = "";
+    public int Total { get { return Malicious + Suspicious + Undetected + Harmless; } }
+    public string Summary {
+        get {
+            if (!Found) return "Not in VirusTotal yet (brand-new or unseen file)";
+            if (Malicious > 0) return Malicious + "/" + Total + " MALICIOUS" + (string.IsNullOrEmpty(ThreatLabel) ? "" : " (" + ThreatLabel + ")");
+            if (Suspicious > 0) return Suspicious + "/" + Total + " Suspicious";
+            return "0/" + Total + " Clean";
+        }
+    }
+}
+
+#pragma warning disable 0649
+[DataContract]
+class VtStatsDto {
+    [DataMember(Name = "malicious")] public int Malicious;
+    [DataMember(Name = "suspicious")] public int Suspicious;
+    [DataMember(Name = "undetected")] public int Undetected;
+    [DataMember(Name = "harmless")] public int Harmless;
+}
+
+[DataContract]
+class VtThreatClassDto {
+    [DataMember(Name = "suggested_threat_label")] public string SuggestedThreatLabel;
+}
+
+[DataContract]
+class VtAttributesDto {
+    [DataMember(Name = "last_analysis_stats")] public VtStatsDto LastAnalysisStats;
+    [DataMember(Name = "popular_threat_classification")] public VtThreatClassDto PopularThreatClass;
+}
+
+[DataContract]
+class VtDataDto {
+    [DataMember(Name = "attributes")] public VtAttributesDto Attributes;
+}
+
+[DataContract]
+class VtRootDto {
+    [DataMember(Name = "data")] public VtDataDto Data;
+}
+#pragma warning restore 0649
+
 public class Folders {
     public string Windows = "";
     public string ProgramData = "";
@@ -188,7 +261,11 @@ public static class Logic {
         "regsvr32 /s /i:http", "regsvr32.exe /s /i:http", "certutil -urlcache",
         "certutil.exe -urlcache", "bitsadmin /transfer", "bitsadmin.exe /transfer",
         "rundll32 javascript:", "powershell -nop -w hidden", "curl.exe http",
-        "invoke-webrequest", "start-bitstransfer"
+        "invoke-webrequest", "start-bitstransfer",
+        "system.net.sockets.tcpclient", "vssadmin delete shadows", "wmic shadowcopy delete",
+        "bcdedit /set {default} recoveryenabled no", "set-mppreference -disablerealtimemonitoring",
+        "add-mppreference -exclusionpath", "net localgroup administrators", "net user /add",
+        "wevtutil cl security"
     };
 
     static readonly string[] BrowserFamilies = { "chrome", "edge", "brave", "firefox", "opera", "vivaldi" };
@@ -925,6 +1002,137 @@ public static class Logic {
         } catch {
             return null;
         }
+    }
+
+    // ---- Crypto-Miner & Remote-Access / Hacker Watch rules ----
+    static readonly int[] MiningPorts = {
+        3333, 4444, 5555, 7777, 8888, 9999, 14433, 14444, 14455, 33333
+    };
+
+    static readonly string[] MiningDomainTokens = {
+        "stratum", "minexmr", "nanopool", "supportxmr", "2miners", "f2pool",
+        "ethermine", "nicehash", "unmineable", "herominers", "hashvault",
+        "flexpool", "miningpool", "xmrig", "pool.minergate", "xmrpool"
+    };
+
+    static readonly string[] KnownMinerNames = {
+        "xmrig", "nbminer", "t-rex", "lolminer", "gminer", "phoenixminer",
+        "cgminer", "bfgminer", "ccminer", "ethminer", "cpuminer", "minerd",
+        "claymore", "srbminer", "teamredminer", "bzminer"
+    };
+
+    static string BaseExeName(string procNameOrPath) {
+        if (string.IsNullOrEmpty(procNameOrPath)) return "";
+        string s = NormalizePath(procNameOrPath);
+        int sl = s.LastIndexOf('\\');
+        if (sl >= 0 && sl + 1 < s.Length) s = s.Substring(sl + 1);
+        if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s.Substring(0, s.Length - 4);
+        return s.ToLowerInvariant();
+    }
+
+    public static bool IsMiningPort(int port) {
+        for (int i = 0; i < MiningPorts.Length; i++) {
+            if (MiningPorts[i] == port) return true;
+        }
+        return false;
+    }
+
+    public static bool IsMiningDomain(string domain) {
+        if (string.IsNullOrEmpty(domain)) return false;
+        string low = domain.ToLowerInvariant();
+        for (int i = 0; i < MiningDomainTokens.Length; i++) {
+            if (low.Contains(MiningDomainTokens[i])) return true;
+        }
+        return false;
+    }
+
+    public static bool IsKnownMinerName(string procNameOrPath) {
+        string baseName = BaseExeName(procNameOrPath);
+        if (baseName.Length == 0) return false;
+        for (int i = 0; i < KnownMinerNames.Length; i++) {
+            if (baseName == KnownMinerNames[i]) return true;
+        }
+        return false;
+    }
+
+    public static string DetectRemoteTool(string procNameOrPath) {
+        string n = BaseExeName(procNameOrPath);
+        if (n.Length == 0) return "";
+        if (n == "anydesk") return "AnyDesk";
+        if (n == "teamviewer" || n == "teamviewer_service") return "TeamViewer";
+        if (n == "rustdesk") return "RustDesk";
+        if (n.StartsWith("screenconnect", StringComparison.Ordinal)) return "ScreenConnect";
+        if (n == "strwinclt" || n == "sragentsvc" || n == "splashtop") return "Splashtop";
+        if (n == "ultraviewer" || n == "ultraviewer_desktop" || n == "ultraviewer_service") return "UltraViewer";
+        if (n == "aeroadmin") return "AeroAdmin";
+        if (n == "aa_v3" || n == "ammyy") return "Ammyy Admin";
+        if (n == "parsecd") return "Parsec";
+        if (n == "meshagent") return "MeshAgent";
+        if (n == "dwagent") return "DWAgent";
+        if (n == "ateraagent") return "Atera";
+        if (n == "winvnc" || n == "tvnserver" || n == "uvnc_service") return "VNC Server";
+        if (n == "lmiguardiansvc" || n == "logmein") return "LogMeIn";
+        if (n == "ngrok") return "ngrok tunnel";
+        if (n == "cloudflared") return "Cloudflare tunnel";
+        if (n == "chisel") return "Chisel tunnel";
+        if (n == "frpc") return "FRP tunnel";
+        return "";
+    }
+
+    // ---- VirusTotal v3 hash lookup helpers ----
+    public static bool IsValidSha256(string s) {
+        if (string.IsNullOrEmpty(s) || s.Length != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = s[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    public static VtResult ParseVirusTotalJson(string json) {
+        if (string.IsNullOrEmpty(json)) return null;
+        try {
+            VtRootDto root;
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            using (var ms = new MemoryStream(bytes)) {
+                var ser = new DataContractJsonSerializer(typeof(VtRootDto));
+                root = ser.ReadObject(ms) as VtRootDto;
+            }
+            if (root == null || root.Data == null || root.Data.Attributes == null || root.Data.Attributes.LastAnalysisStats == null) {
+                return null;
+            }
+            VtStatsDto st = root.Data.Attributes.LastAnalysisStats;
+            string label = root.Data.Attributes.PopularThreatClass != null
+                ? (root.Data.Attributes.PopularThreatClass.SuggestedThreatLabel ?? "")
+                : "";
+            return new VtResult {
+                Found = true,
+                Malicious = st.Malicious,
+                Suspicious = st.Suspicious,
+                Undetected = st.Undetected,
+                Harmless = st.Harmless,
+                ThreatLabel = label
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    // ---- Quarantine safety rules ----
+    public static bool CanQuarantine(string path, SigInfo sig, Folders f, string selfPath, bool autoMode) {
+        string np = NormalizePath(path);
+        if (string.IsNullOrEmpty(np)) return false;
+        if (!string.IsNullOrEmpty(selfPath) && Same(np, selfPath)) return false;
+        if (f != null) {
+            if (IsCritical(np, f) || IsDefender(np, f) || IsWindowsSystemBin(np, f)) return false;
+            if (!string.IsNullOrEmpty(f.Windows) && Under(np, f.Windows)) return false;
+        }
+        if (autoMode) {
+            if (sig != null && sig.IsTrustedSig) return false;
+            if (f != null && (Under(np, f.ProgramFiles) || Under(np, f.ProgramFilesX86))) return false;
+        }
+        return true;
     }
 }
 }

@@ -241,6 +241,7 @@ public static class Win {
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder name, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
     [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h);
 
     static string PathOf(IntPtr h) {
@@ -1878,6 +1879,182 @@ public static class Win {
         }
     }
 
+    // ---- Optional VirusTotal v3 Hash-Only Lookup (never uploads private files) ----
+    public static VtResult LookupVirusTotal(string sha256, string apiKey) {
+        if (!Logic.IsValidSha256(sha256)) throw new Exception("Invalid SHA-256 hash.");
+        string key = (apiKey ?? "").Trim();
+        if (key.Length == 0) throw new Exception("No VirusTotal API key is configured.");
+
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        string url = "https://www.virustotal.com/api/v3/files/" + sha256.ToLowerInvariant();
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "GET";
+        req.Headers["x-apikey"] = key;
+        req.UserAgent = "DecoyGuard/" + VersionOf(Me);
+        req.Accept = "application/json";
+        req.Timeout = 15000;
+        req.ReadWriteTimeout = 15000;
+
+        try {
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (Stream s = resp.GetResponseStream())
+            using (var sr = new StreamReader(s, Encoding.UTF8)) {
+                VtResult parsed = Logic.ParseVirusTotalJson(sr.ReadToEnd());
+                if (parsed == null) throw new Exception("Unexpected response from VirusTotal.");
+                return parsed;
+            }
+        } catch (WebException wx) {
+            var http = wx.Response as HttpWebResponse;
+            if (http != null) {
+                int code = (int)http.StatusCode;
+                if (code == 404) return new VtResult { Found = false };
+                if (code == 401 || code == 403) throw new Exception("VirusTotal API key was rejected. Check your key in Scan > VirusTotal key.");
+                if (code == 429) throw new Exception("VirusTotal free API rate limit reached (4 lookups/min). Wait a moment and try again.");
+                throw new Exception("VirusTotal returned HTTP " + code + ".");
+            }
+            throw new Exception("Could not reach VirusTotal: " + wx.Message);
+        }
+    }
+
+    // ---- Quarantine Vault (neutralizes first 4KB via XOR 0x5A so files cannot execute) ----
+    const byte QuarantineXor = 0x5A;
+    const int QuarantineXorMax = 4096;
+
+    static void ToggleXorHeader(string filePath, int xorLen) {
+        if (xorLen <= 0) return;
+        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+            int n = (int)Math.Min(xorLen, fs.Length);
+            if (n <= 0) return;
+            byte[] buf = new byte[n];
+            int read = fs.Read(buf, 0, n);
+            for (int i = 0; i < read; i++) buf[i] ^= QuarantineXor;
+            fs.Position = 0;
+            fs.Write(buf, 0, read);
+        }
+    }
+
+    public static QuarantineItem QuarantineFile(string sourcePath, string vaultDir, string reason) {
+        string np = Logic.NormalizePath(sourcePath);
+        if (string.IsNullOrEmpty(np) || !File.Exists(np)) throw new Exception("File not found: " + np);
+        if (!Logic.CanQuarantine(np, CheckSignature(np), Folders(), Me, false)) {
+            throw new Exception("Protected Windows or DecoyGuard file cannot be quarantined.");
+        }
+
+        Directory.CreateDirectory(vaultDir);
+        string sha = Sha256(np);
+        long size = new FileInfo(np).Length;
+        int xorLen = (int)Math.Min(size, QuarantineXorMax);
+        string id = DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+        string vaultFile = Path.Combine(vaultDir, id + ".dgq");
+        string metaFile = Path.Combine(vaultDir, id + ".meta");
+        DateTime now = DateTime.Now;
+
+        File.Copy(np, vaultFile, true);
+        ToggleXorHeader(vaultFile, xorLen);
+
+        File.WriteAllLines(metaFile, new[] {
+            "id=" + id,
+            "originalPath=" + np,
+            "reason=" + (reason ?? "").Replace('\r', ' ').Replace('\n', ' '),
+            "sha256=" + sha,
+            "time=" + now.ToString("o"),
+            "size=" + size,
+            "xorLen=" + xorLen
+        }, Encoding.UTF8);
+
+        try {
+            FileAttributes attrs = File.GetAttributes(np);
+            if ((attrs & (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System)) != 0) {
+                File.SetAttributes(np, FileAttributes.Normal);
+            }
+            File.Delete(np);
+        } catch (Exception x) {
+            try { File.Delete(vaultFile); } catch { }
+            try { File.Delete(metaFile); } catch { }
+            throw new Exception("Could not remove original file (still locked?): " + x.Message);
+        }
+
+        return new QuarantineItem {
+            Id = id,
+            OriginalPath = np,
+            Reason = reason ?? "",
+            Sha256 = sha,
+            VaultFile = vaultFile,
+            MetaFile = metaFile,
+            Time = now,
+            Size = size,
+            XorLen = xorLen
+        };
+    }
+
+    public static List<QuarantineItem> ListQuarantine(string vaultDir) {
+        var list = new List<QuarantineItem>();
+        if (string.IsNullOrEmpty(vaultDir) || !Directory.Exists(vaultDir)) return list;
+        string[] metas;
+        try { metas = Directory.GetFiles(vaultDir, "*.meta"); } catch { return list; }
+        for (int i = 0; i < metas.Length; i++) {
+            try {
+                string mf = metas[i];
+                var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string line in File.ReadAllLines(mf, Encoding.UTF8)) {
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    d[line.Substring(0, eq).Trim()] = line.Substring(eq + 1);
+                }
+                string id = d.ContainsKey("id") ? d["id"] : Path.GetFileNameWithoutExtension(mf);
+                string vf = Path.Combine(vaultDir, id + ".dgq");
+                DateTime t;
+                long sz = 0;
+                int xl = 0;
+                DateTime.TryParse(d.ContainsKey("time") ? d["time"] : "", out t);
+                long.TryParse(d.ContainsKey("size") ? d["size"] : "0", out sz);
+                int.TryParse(d.ContainsKey("xorLen") ? d["xorLen"] : "0", out xl);
+                list.Add(new QuarantineItem {
+                    Id = id,
+                    OriginalPath = d.ContainsKey("originalPath") ? d["originalPath"] : "",
+                    Reason = d.ContainsKey("reason") ? d["reason"] : "",
+                    Sha256 = d.ContainsKey("sha256") ? d["sha256"] : "",
+                    VaultFile = vf,
+                    MetaFile = mf,
+                    Time = t,
+                    Size = sz,
+                    XorLen = xl
+                });
+            } catch { }
+        }
+        return list.OrderByDescending(x => x.Time).ToList();
+    }
+
+    public static void RestoreQuarantine(QuarantineItem item) {
+        if (item == null || string.IsNullOrEmpty(item.VaultFile) || !File.Exists(item.VaultFile)) {
+            throw new Exception("Quarantined file data is missing.");
+        }
+        if (File.Exists(item.OriginalPath)) {
+            throw new Exception("A file already exists at the original location. Move or delete it first.");
+        }
+        string parent = Path.GetDirectoryName(item.OriginalPath);
+        if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
+
+        File.Copy(item.VaultFile, item.OriginalPath, false);
+        ToggleXorHeader(item.OriginalPath, item.XorLen);
+
+        if (!string.IsNullOrEmpty(item.Sha256)) {
+            string actual = Sha256(item.OriginalPath);
+            if (!string.Equals(actual, item.Sha256, StringComparison.OrdinalIgnoreCase)) {
+                try { File.Delete(item.OriginalPath); } catch { }
+                throw new Exception("Restored file checksum mismatch — vault file may be damaged.");
+            }
+        }
+        try { File.Delete(item.VaultFile); } catch { }
+        try { File.Delete(item.MetaFile); } catch { }
+    }
+
+    public static void DeleteQuarantine(QuarantineItem item) {
+        if (item == null) return;
+        if (!string.IsNullOrEmpty(item.VaultFile) && File.Exists(item.VaultFile)) File.Delete(item.VaultFile);
+        if (!string.IsNullOrEmpty(item.MetaFile) && File.Exists(item.MetaFile)) File.Delete(item.MetaFile);
+    }
+
     public static bool AutoStartOn() {
         return Run(Sys("schtasks.exe"), "/query /tn " + TaskName) == 0;
     }
@@ -1977,6 +2154,209 @@ public static class Win {
             CreateNoWindow = true,
             WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System)
         });
+    }
+
+    // ---- Crypto-Miner, Remote-Access & Attack Shell Checks ----
+    public static List<LiveThreat> SampleHighCpuProcesses(Dictionary<int, Tuple<long, DateTime>> cpuState, double minPct) {
+        var found = new List<LiveThreat>();
+        int ownPid = Process.GetCurrentProcess().Id;
+        DateTime now = DateTime.UtcNow;
+        var seenPids = new HashSet<int>();
+        Folders f = Folders();
+        int cores = Math.Max(1, Environment.ProcessorCount);
+        if (cpuState == null) cpuState = new Dictionary<int, Tuple<long, DateTime>>();
+
+        foreach (Process p in Process.GetProcesses()) {
+            using (p) {
+                try {
+                    if (p.Id <= 4 || p.Id == ownPid) continue;
+                    seenPids.Add(p.Id);
+                    string pName = p.ProcessName ?? "";
+                    bool knownMiner = Logic.IsKnownMinerName(pName);
+
+                    double pct = 0.0;
+                    IntPtr h = OpenProcess(0x1000, false, p.Id);
+                    if (h != IntPtr.Zero) {
+                        try {
+                            long cTime, eTime, kTime, uTime;
+                            if (GetProcessTimes(h, out cTime, out eTime, out kTime, out uTime)) {
+                                long total = kTime + uTime;
+                                Tuple<long, DateTime> prev;
+                                if (cpuState.TryGetValue(p.Id, out prev)) {
+                                    double elapsed = (now - prev.Item2).TotalSeconds;
+                                    if (elapsed >= 2.0) {
+                                        long delta = total - prev.Item1;
+                                        if (delta > 0) pct = (delta / (elapsed * 10000000.0 * cores)) * 100.0;
+                                    }
+                                }
+                                cpuState[p.Id] = Tuple.Create(total, now);
+                            }
+                        } finally {
+                            CloseHandle(h);
+                        }
+                    }
+
+                    if (!knownMiner && pct < minPct) continue;
+                    string path = ProgramPath(p.Id);
+                    if (!knownMiner && (Logic.IsWindowsSystemBin(path, f) || Logic.IsDefender(path, f))) continue;
+                    SigInfo sig = File.Exists(path) ? CheckSignature(path) : new SigInfo { Status = SigStatus.Unsigned };
+                    if (!knownMiner && sig.IsTrustedSig) continue;
+
+                    found.Add(new LiveThreat {
+                        Category = "Miner",
+                        Severity = knownMiner ? "High" : "Medium",
+                        Name = knownMiner ? ("Known miner: " + pName) : pName,
+                        Path = path,
+                        Pid = p.Id,
+                        CpuPct = Math.Round(pct, 1),
+                        Detail = knownMiner
+                            ? ("Known crypto-miner binary running" + (pct > 0 ? (" (" + Math.Round(pct, 1) + "% CPU)") : ""))
+                            : ("Unsigned app using " + Math.Round(pct, 1) + "% CPU")
+                    });
+                } catch { }
+            }
+        }
+
+        // Prune dead PIDs so cpuState stays tiny
+        var dead = cpuState.Keys.Where(id => !seenPids.Contains(id)).ToList();
+        for (int i = 0; i < dead.Count; i++) cpuState.Remove(dead[i]);
+        return found;
+    }
+
+    public static List<LiveThreat> FindRemoteTools() {
+        var found = new List<LiveThreat>();
+        int ownPid = Process.GetCurrentProcess().Id;
+        foreach (Process p in Process.GetProcesses()) {
+            using (p) {
+                try {
+                    if (p.Id <= 4 || p.Id == ownPid) continue;
+                    string tool = Logic.DetectRemoteTool(p.ProcessName);
+                    if (string.IsNullOrEmpty(tool)) continue;
+                    string path = ProgramPath(p.Id);
+                    bool isTunnel = tool.IndexOf("tunnel", StringComparison.OrdinalIgnoreCase) >= 0;
+                    found.Add(new LiveThreat {
+                        Category = "Remote",
+                        Severity = isTunnel ? "High" : "Medium",
+                        Name = tool,
+                        Path = path,
+                        Pid = p.Id,
+                        Detail = isTunnel ? "Reverse-tunnel tool running (bypasses firewall)" : "Remote-access tool running"
+                    });
+                } catch { }
+            }
+        }
+        return found;
+    }
+
+    public static List<LiveThreat> FindSuspiciousShells() {
+        var found = new List<LiveThreat>();
+        int ownPid = Process.GetCurrentProcess().Id;
+        try {
+            string q = "SELECT ProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process WHERE "
+                + "Name='powershell.exe' OR Name='pwsh.exe' OR Name='cmd.exe' OR Name='mshta.exe' "
+                + "OR Name='wscript.exe' OR Name='cscript.exe' OR Name='rundll32.exe' OR Name='regsvr32.exe' "
+                + "OR Name='certutil.exe' OR Name='bitsadmin.exe'";
+            foreach (ManagementBaseObject o in Query(@"root\cimv2", q)) {
+                try {
+                    int pid = Convert.ToInt32(o["ProcessId"]);
+                    if (pid <= 4 || pid == ownPid) continue;
+                    string name = o["Name"] as string ?? "";
+                    string cmd = o["CommandLine"] as string ?? "";
+                    if (!Logic.IsSuspiciousCommand(cmd)) continue;
+                    string path = Logic.NormalizePath(o["ExecutablePath"] as string ?? "");
+                    if (string.IsNullOrEmpty(path)) path = ProgramPath(pid);
+                    found.Add(new LiveThreat {
+                        Category = "Shell",
+                        Severity = "High",
+                        Name = name,
+                        Path = path,
+                        Pid = pid,
+                        CommandLine = cmd,
+                        Detail = "Suspicious hidden or attack command line"
+                    });
+                } catch { }
+            }
+        } catch { }
+        return found;
+    }
+
+    public static bool IsRdpEnabled() {
+        try {
+            using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (var k = b.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Terminal Server")) {
+                if (k == null) return false;
+                object v = k.GetValue("fDenyTSConnections");
+                if (v == null) return false;
+                return Convert.ToInt32(v) == 0;
+            }
+        } catch {
+            return false;
+        }
+    }
+
+    public static List<LiveThreat> ScanLiveThreats(Dictionary<string, string> dnsMap, ICollection<string> trusted) {
+        var list = new List<LiveThreat>();
+        var trustSet = new HashSet<string>(trusted ?? new string[0], StringComparer.OrdinalIgnoreCase);
+
+        // 1. Active mining pool sockets / known miners
+        try {
+            var pidCache = new Dictionary<int, Tuple<string, string>>();
+            List<NetRow> net = NetworkFast(pidCache);
+            var seenPool = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < net.Count; i++) {
+                NetRow r = net[i];
+                if (!Logic.IsOutside(r)) continue;
+                if (!string.IsNullOrEmpty(r.Path) && trustSet.Contains(r.Path)) continue;
+                string dom = "";
+                if (dnsMap != null && !string.IsNullOrEmpty(r.Remote)) dnsMap.TryGetValue(r.Remote, out dom);
+                bool knownMiner = Logic.IsKnownMinerName(r.Name) || Logic.IsKnownMinerName(r.Path);
+                bool poolDom = Logic.IsMiningDomain(dom);
+                bool poolPort = Logic.IsMiningPort(r.RemotePort);
+                if (!knownMiner && !poolDom && !poolPort) continue;
+                string key = r.Pid + "|" + r.Remote + "|" + r.RemotePort;
+                if (!seenPool.Add(key)) continue;
+                list.Add(new LiveThreat {
+                    Category = "Miner",
+                    Severity = (knownMiner || poolDom) ? "High" : "Medium",
+                    Name = r.Name,
+                    Path = r.Path,
+                    Pid = r.Pid,
+                    Detail = knownMiner ? "Known crypto-miner connected to " + r.Remote + ":" + r.RemotePort
+                        : poolDom ? "Mining pool connection: " + dom + " (" + r.Remote + ":" + r.RemotePort + ")"
+                        : "Connected to common mining port " + r.RemotePort + " (" + r.Remote + ")"
+                });
+            }
+        } catch { }
+
+        // 2. Remote-access & reverse-tunnel tools
+        foreach (LiveThreat rt in FindRemoteTools()) {
+            if (!string.IsNullOrEmpty(rt.Path) && trustSet.Contains(rt.Path)) continue;
+            list.Add(rt);
+        }
+
+        // 3. Suspicious attack shells
+        foreach (LiveThreat sh in FindSuspiciousShells()) {
+            if (!string.IsNullOrEmpty(sh.Path) && trustSet.Contains(sh.Path)) continue;
+            list.Add(sh);
+        }
+
+        // 4. Windows Remote Desktop (RDP) enabled check
+        if (IsRdpEnabled()) {
+            list.Add(new LiveThreat {
+                Category = "RDP",
+                Severity = "Medium",
+                Name = "Windows Remote Desktop (RDP)",
+                Path = "",
+                Pid = 0,
+                Detail = "RDP is ON — turn it off in Windows Settings if you don't use it"
+            });
+        }
+
+        return list
+            .OrderBy(x => x.Severity == "High" ? 0 : 1)
+            .ThenBy(x => x.Category)
+            .ThenBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     // ---- Looks ----
