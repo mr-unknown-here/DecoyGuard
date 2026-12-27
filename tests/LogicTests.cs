@@ -217,6 +217,14 @@ class LogicTests {
         string extLowJson = "{\"name\":\"SimpleTheme\",\"version\":\"1.0\",\"update_url\":\"https://edge.microsoft.com/extensionwebstorebase/v1/crx\",\"permissions\":[\"storage\"]}";
         BrowserExtension extLow = Logic.ParseExtensionManifest(extLowJson, "Edge", "Default", "jkl", @"C:\ext4", "", true);
         Check("ParseExtensionManifest marks basic Store ext as Low", extLow != null && extLow.Risk == "Low", extLow == null ? "null" : extLow.Risk);
+
+        string gxModJson = "{\"name\":\"Nannino\",\"version\":\"1.0\",\"update_url\":\"https://api.gx.me/store/mods/update\",\"mod\":{\"schema_version\":1,\"payload\":{}}}";
+        BrowserExtension gxMod = Logic.ParseExtensionManifest(gxModJson, "Opera GX", "Default", "mod1", @"C:\gxmod", "Hollow Knight", false);
+        Check("ParseExtensionManifest marks Opera GX Mod as Low (not sideloaded)", gxMod != null && gxMod.IsMod && !gxMod.Sideloaded && gxMod.Risk == "Low", gxMod == null ? "null" : (gxMod.Risk + " side=" + gxMod.Sideloaded));
+
+        string operaBuiltinJson = "{\"name\":\"Opera Norway AS\",\"version\":\"9.85\",\"author\":\"Opera Norway AS\",\"update_url\":\"https://extension-updates.opera.com/api/omaha/update/\",\"permissions\":[\"debugger\",\"<all_urls>\"]}";
+        BrowserExtension operaBuiltin = Logic.ParseExtensionManifest(operaBuiltinJson, "Opera GX", "Default", "op1", @"C:\op", "Opera AI", false);
+        Check("ParseExtensionManifest marks Opera built-in cleanly", operaBuiltin != null && operaBuiltin.IsBuiltIn && !operaBuiltin.Sideloaded && operaBuiltin.Risk == "Built-in", operaBuiltin == null ? "null" : (operaBuiltin.Risk + " side=" + operaBuiltin.Sideloaded));
     }
 
     static void RunWindowsSmokeTests() {
