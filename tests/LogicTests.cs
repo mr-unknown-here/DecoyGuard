@@ -225,6 +225,52 @@ class LogicTests {
         string operaBuiltinJson = "{\"name\":\"Opera Norway AS\",\"version\":\"9.85\",\"author\":\"Opera Norway AS\",\"update_url\":\"https://extension-updates.opera.com/api/omaha/update/\",\"permissions\":[\"debugger\",\"<all_urls>\"]}";
         BrowserExtension operaBuiltin = Logic.ParseExtensionManifest(operaBuiltinJson, "Opera GX", "Default", "op1", @"C:\op", "Opera AI", false);
         Check("ParseExtensionManifest marks Opera built-in cleanly", operaBuiltin != null && operaBuiltin.IsBuiltIn && !operaBuiltin.Sideloaded && operaBuiltin.Risk == "Built-in", operaBuiltin == null ? "null" : (operaBuiltin.Risk + " side=" + operaBuiltin.Sideloaded));
+
+        // Crypto-miner & remote-access / hacker watch rules
+        Check("IsMiningPort detects 3333 and 14444", Logic.IsMiningPort(3333) && Logic.IsMiningPort(14444));
+        Check("IsMiningPort ignores 443 and 80", !Logic.IsMiningPort(443) && !Logic.IsMiningPort(80));
+        Check("IsMiningDomain detects mining pools", Logic.IsMiningDomain("pool.supportxmr.com") && Logic.IsMiningDomain("xmr.nanopool.org"));
+        Check("IsMiningDomain ignores github.com", !Logic.IsMiningDomain("github.com"));
+        Check("IsKnownMinerName detects xmrig and t-rex", Logic.IsKnownMinerName("xmrig.exe") && Logic.IsKnownMinerName(@"C:\Temp\t-rex.exe"));
+        Check("IsKnownMinerName ignores chrome.exe", !Logic.IsKnownMinerName("chrome.exe"));
+        Check("DetectRemoteTool detects AnyDesk, TeamViewer, RustDesk, ngrok, cloudflared",
+            Logic.DetectRemoteTool("AnyDesk.exe") == "AnyDesk"
+            && Logic.DetectRemoteTool("TeamViewer.exe") == "TeamViewer"
+            && Logic.DetectRemoteTool("rustdesk.exe") == "RustDesk"
+            && Logic.DetectRemoteTool("ngrok.exe") == "ngrok tunnel"
+            && Logic.DetectRemoteTool("cloudflared.exe") == "Cloudflare tunnel");
+        Check("DetectRemoteTool ignores notepad.exe", Logic.DetectRemoteTool("notepad.exe") == "");
+        Check("IsSuspiciousCommand detects ransomware shadow-copy wipe",
+            Logic.IsSuspiciousCommand("vssadmin delete shadows /all /quiet"));
+        Check("IsSuspiciousCommand detects Defender exclusion tamper",
+            Logic.IsSuspiciousCommand("powershell -Command Add-MpPreference -ExclusionPath C:\\"));
+        Check("IsSuspiciousCommand detects reverse-shell TCPClient",
+            Logic.IsSuspiciousCommand("powershell -nop -c \"$c=New-Object System.Net.Sockets.TCPClient('1.2.3.4',4444)\""));
+        Check("IsSuspiciousCommand detects admin group escalation",
+            Logic.IsSuspiciousCommand("cmd /c net localgroup administrators attacker /add"));
+
+        // VirusTotal v3 parser & hash validator
+        Check("IsValidSha256 accepts 64-char hex", Logic.IsValidSha256("c18a07467fa5d63424c0fd29d0c5c89ec6dd077e93a25362a495f8910359b6f4"));
+        Check("IsValidSha256 rejects short/non-hex strings", !Logic.IsValidSha256("abc") && !Logic.IsValidSha256(new string('z', 64)));
+
+        string vtCleanJson = "{\"data\":{\"attributes\":{\"last_analysis_stats\":{\"malicious\":0,\"suspicious\":0,\"undetected\":70,\"harmless\":2}}}}";
+        VtResult vtClean = Logic.ParseVirusTotalJson(vtCleanJson);
+        Check("ParseVirusTotalJson parses clean 0/72 score", vtClean != null && vtClean.Found && vtClean.Malicious == 0 && vtClean.Total == 72 && vtClean.Summary == "0/72 Clean", vtClean == null ? "null" : vtClean.Summary);
+
+        string vtBadJson = "{\"data\":{\"attributes\":{\"last_analysis_stats\":{\"malicious\":14,\"suspicious\":2,\"undetected\":56,\"harmless\":0},\"popular_threat_classification\":{\"suggested_threat_label\":\"trojan.stealer\"}}}}";
+        VtResult vtBad = Logic.ParseVirusTotalJson(vtBadJson);
+        Check("ParseVirusTotalJson parses malicious score and label", vtBad != null && vtBad.Malicious == 14 && vtBad.Total == 72 && vtBad.Summary == "14/72 MALICIOUS (trojan.stealer)", vtBad == null ? "null" : vtBad.Summary);
+
+        Check("ParseVirusTotalJson returns null on malformed JSON", Logic.ParseVirusTotalJson("{broken") == null);
+
+        // Quarantine safety rules
+        var validSig = new SigInfo { Status = SigStatus.Valid, Publisher = "Trusted Vendor" };
+        Check("CanQuarantine blocks Windows files", !Logic.CanQuarantine(@"C:\Windows\System32\cmd.exe", unsigned, f, @"C:\Program Files\DecoyGuard\DecoyGuard.exe", false));
+        Check("CanQuarantine blocks DecoyGuard itself", !Logic.CanQuarantine(@"C:\Program Files\DecoyGuard\DecoyGuard.exe", unsigned, f, @"C:\Program Files\DecoyGuard\DecoyGuard.exe", false));
+        Check("CanQuarantine auto mode blocks signed apps", !Logic.CanQuarantine(@"C:\Users\Alice\Downloads\app.exe", validSig, f, @"C:\DG.exe", true));
+        Check("CanQuarantine auto mode blocks Program Files", !Logic.CanQuarantine(@"C:\Program Files\Tool\tool.exe", unsigned, f, @"C:\DG.exe", true));
+        Check("CanQuarantine auto mode allows unsigned Downloads exe", Logic.CanQuarantine(@"C:\Users\Alice\Downloads\evil.exe", unsigned, f, @"C:\DG.exe", true));
+        Check("CanQuarantine manual mode allows Program Files non-Windows exe", Logic.CanQuarantine(@"C:\Program Files\Sketchy\bad.exe", unsigned, f, @"C:\DG.exe", false));
     }
 
     static void RunWindowsSmokeTests() {
@@ -287,6 +333,46 @@ class LogicTests {
         var pidCache = new Dictionary<int, Tuple<string, string>>();
         var fastNet = Win.NetworkFast(pidCache);
         Check("Win.NetworkFast() returns TCP and UDP rows", fastNet.Any(r => r.Proto == "TCP") && fastNet.Any(r => r.Proto == "UDP"), "count=" + fastNet.Count);
+
+        // v3.3 miner & remote-access smoke tests
+        var cpuState = new Dictionary<int, Tuple<long, DateTime>>();
+        var cpuHits = Win.SampleHighCpuProcesses(cpuState, 40.0);
+        Check("Win.SampleHighCpuProcesses() executes without throwing", cpuHits != null && cpuState.Count > 0, "tracked=" + cpuState.Count);
+
+        var remotes = Win.FindRemoteTools();
+        Check("Win.FindRemoteTools() executes without throwing", remotes != null, "count=" + (remotes == null ? 0 : remotes.Count));
+
+        var shells = Win.FindSuspiciousShells();
+        Check("Win.FindSuspiciousShells() executes without throwing", shells != null, "count=" + (shells == null ? 0 : shells.Count));
+
+        bool rdpOn = Win.IsRdpEnabled();
+        Check("Win.IsRdpEnabled() executes without throwing", true, "rdpOn=" + rdpOn);
+
+        // Quarantine Vault roundtrip test (strictly inside a temp folder, cleaned up in finally)
+        string qRoot = Path.Combine(Path.GetTempPath(), "dg_qtest_" + Guid.NewGuid().ToString("N"));
+        try {
+            string vault = Path.Combine(qRoot, "Vault");
+            string sample = Path.Combine(qRoot, "dummy.exe");
+            Directory.CreateDirectory(qRoot);
+            byte[] payload = new byte[512];
+            payload[0] = (byte)'M';
+            payload[1] = (byte)'Z';
+            for (int i = 2; i < payload.Length; i++) payload[i] = (byte)(i % 251);
+            File.WriteAllBytes(sample, payload);
+            string origHash = Win.Sha256(sample);
+
+            QuarantineItem qi = Win.QuarantineFile(sample, vault, "Unit test");
+            byte[] vaultBytes = File.ReadAllBytes(qi.VaultFile);
+            bool neutralized = (vaultBytes[0] != (byte)'M' && vaultBytes[1] != (byte)'Z');
+            Check("QuarantineFile deletes original and neutralizes header", !File.Exists(sample) && neutralized);
+            Check("ListQuarantine finds newly quarantined item", Win.ListQuarantine(vault).Any(x => x.Id == qi.Id));
+
+            Win.RestoreQuarantine(qi);
+            string restoredHash = Win.Sha256(sample);
+            Check("RestoreQuarantine restores exact SHA-256 and cleans vault", File.Exists(sample) && restoredHash == origHash && !File.Exists(qi.VaultFile) && !File.Exists(qi.MetaFile), restoredHash);
+        } finally {
+            try { if (Directory.Exists(qRoot)) Directory.Delete(qRoot, true); } catch { }
+        }
     }
 
     static int Main() {
