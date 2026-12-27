@@ -1,0 +1,831 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+
+namespace DecoyGuard {
+public class LogRow {
+    public DateTime Time;
+    public string Kind = "";
+    public string Program = "";
+    public string Text = "";
+    public string File = "";
+    public string Access = "";
+    public string User = "";
+    public string CommandLine = "";
+    public string ParentPath = "";
+    public string Publisher = "";
+    public string Sha256 = "";
+    public int Pid;
+}
+
+public class DecoyStatus {
+    public string Path = "";
+    public bool IsCustom;
+    public bool Exists;
+    public bool Audited;
+    public string State {
+        get {
+            if (!Exists) return "Missing";
+            if (!Audited) return "SACL missing";
+            return "Protected";
+        }
+    }
+}
+
+public class Engine {
+    public event Action<LogRow> Logged;
+    public event Action Changed;
+
+    readonly object gate = new object();
+    readonly object logGate = new object();
+    readonly Dictionary<string, DateTime> recent = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+    readonly string dir, settingsFile, logFile, oldLogFile, auditFile, auditCheckFile;
+    public readonly Folders F = Win.Folders();
+
+    IDisposable watcher;
+    Thread loop;
+    volatile bool quit;
+    List<BrowserWatch> browserFiles = new List<BrowserWatch>();
+    DateTime lastRepair = DateTime.MinValue;
+    bool fwWasOff, avWasOff, avTamperAlerted;
+    const long MaxLogBytes = 5 * 1024 * 1024;
+    const int CurrentSchema = 3;
+
+    // Saved settings (guarded by gate)
+    List<string> decoys = new List<string>();
+    List<string> customDecoys = new List<string>();
+    List<string> trusted = new List<string>();
+    List<string> knownPorts = new List<string>();
+    List<string> knownStartup = new List<string>();
+    List<string> cutAdapters = new List<string>();
+    string inboundBefore = "";
+
+    public volatile bool GuardOn;
+    public volatile bool StopMode;
+    public volatile bool KeepOn;
+    public volatile bool BlockInbound;
+    public volatile bool AutoStart;
+
+    // Live status
+    public volatile DefenderInfo Av = new DefenderInfo();
+    public volatile bool FirewallOn;
+    public volatile bool FirewallKnown;
+    public volatile bool Ready;
+    public volatile bool AuditHealthy = true;
+    public volatile int OpenPorts;
+
+    public string StateDir { get { return dir; } }
+    public string LogFile { get { return logFile; } }
+    public bool Watching { get { lock (gate) { return watcher != null; } } }
+    public int BrowserFileCount { get { lock (gate) { return browserFiles.Count; } } }
+    public int DecoyCount { get { lock (gate) { return decoys.Count; } } }
+
+    public List<string> GetDecoys() { lock (gate) { return new List<string>(decoys); } }
+    public List<string> GetCustomDecoys() { lock (gate) { return new List<string>(customDecoys); } }
+    public List<string> GetTrusted() { lock (gate) { return new List<string>(trusted); } }
+    public List<string> GetCutAdapters() { lock (gate) { return new List<string>(cutAdapters); } }
+    public List<BrowserWatch> GetBrowserFiles() { lock (gate) { return browserFiles.Select(b => new BrowserWatch { Path = b.Path, Family = b.Family }).ToList(); } }
+
+    public Engine() {
+        dir = Win.PrepareStateDir();
+        settingsFile = Path.Combine(dir, "settings.txt");
+        logFile = Path.Combine(dir, "log.txt");
+        oldLogFile = Path.Combine(dir, "log.old.txt");
+        auditFile = Path.Combine(dir, "audit-before.csv");
+        auditCheckFile = Path.Combine(dir, "audit-check.csv");
+        Load();
+    }
+
+    static string CleanTab(string x) {
+        return (x ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+    }
+
+    static string CleanPipe(string x) {
+        return (x ?? "").Replace('|', '/').Replace('\r', ' ').Replace('\n', ' ').Trim();
+    }
+
+    void Load() {
+        lock (gate) {
+            if (!File.Exists(settingsFile)) return;
+            var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in File.ReadAllLines(settingsFile)) {
+                if (string.IsNullOrEmpty(line)) continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = line.Substring(0, eq).Trim();
+                string v = line.Substring(eq + 1);
+                d[k] = v;
+            }
+            Func<string, string> s = k => d.ContainsKey(k) ? d[k] : "";
+            Func<string, List<string>> list = k => s(k).Split(new[] { '\t' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Trim())
+                .Where(x => x.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            int schema = 2;
+            int.TryParse(s("schema"), out schema);
+
+            decoys = list("decoys");
+            customDecoys = list("customDecoys");
+            trusted = list("trusted");
+            knownPorts = schema < CurrentSchema ? new List<string>() : list("ports");
+            knownStartup = list("startup");
+            cutAdapters = list("cut");
+
+            GuardOn = s("guard") == "1";
+            StopMode = s("stop") == "1";
+            KeepOn = s("keep") == "1";
+            BlockInbound = s("inbound") == "1";
+            inboundBefore = s("inboundBefore");
+        }
+    }
+
+    void Save() {
+        lock (gate) {
+            Func<bool, string> b = v => v ? "1" : "0";
+            Func<List<string>, string> l = v => string.Join("\t", v.Where(x => !string.IsNullOrEmpty(x)).Select(CleanTab).ToArray());
+            string tmp = settingsFile + ".new";
+            string bak = settingsFile + ".bak";
+            File.WriteAllLines(tmp, new[] {
+                "schema=" + CurrentSchema,
+                "guard=" + b(GuardOn),
+                "stop=" + b(StopMode),
+                "keep=" + b(KeepOn),
+                "inbound=" + b(BlockInbound),
+                "inboundBefore=" + CleanTab(inboundBefore),
+                "decoys=" + l(decoys),
+                "customDecoys=" + l(customDecoys),
+                "trusted=" + l(trusted),
+                "ports=" + l(knownPorts),
+                "startup=" + l(knownStartup),
+                "cut=" + l(cutAdapters)
+            }, Encoding.UTF8);
+
+            if (File.Exists(settingsFile)) {
+                File.Replace(tmp, settingsFile, bak, true);
+            } else {
+                File.Move(tmp, settingsFile);
+            }
+        }
+    }
+
+    public void Log(string kind, string program, string text) {
+        LogRow r = new LogRow { Time = DateTime.Now, Kind = kind ?? "Info", Program = program ?? "", Text = text ?? "" };
+        EmitLog(r);
+    }
+
+    void EmitLog(LogRow r) {
+        lock (logGate) {
+            try {
+                if (File.Exists(logFile)) {
+                    var fi = new FileInfo(logFile);
+                    if (fi.Length > MaxLogBytes) {
+                        if (File.Exists(oldLogFile)) File.Delete(oldLogFile);
+                        File.Move(logFile, oldLogFile);
+                    }
+                }
+                string line = r.Time.ToString("yyyy-MM-dd HH:mm:ss") + " | " + CleanPipe(r.Kind) + " | " + CleanPipe(r.Program) + " | " + CleanPipe(r.Text);
+                if (!string.IsNullOrEmpty(r.File) || !string.IsNullOrEmpty(r.Sha256) || !string.IsNullOrEmpty(r.CommandLine)) {
+                    line += " || file=" + CleanPipe(r.File)
+                        + "; access=" + CleanPipe(r.Access)
+                        + "; user=" + CleanPipe(r.User)
+                        + "; pid=" + r.Pid
+                        + "; pub=" + CleanPipe(r.Publisher)
+                        + "; sha256=" + CleanPipe(r.Sha256)
+                        + "; parent=" + CleanPipe(r.ParentPath)
+                        + "; cmd=" + CleanPipe(r.CommandLine);
+                }
+                File.AppendAllText(logFile, line + Environment.NewLine, Encoding.UTF8);
+            } catch { }
+        }
+        Action<LogRow> h = Logged;
+        if (h != null) h(r);
+    }
+
+    void Notify() {
+        Action h = Changed;
+        if (h != null) h();
+    }
+
+    public void Start() {
+        loop = new Thread(Loop) { IsBackground = true };
+        loop.Start();
+    }
+
+    public void Stop() {
+        quit = true;
+        lock (gate) {
+            if (watcher != null) {
+                watcher.Dispose();
+                watcher = null;
+            }
+        }
+    }
+
+    void Try(string what, Action a) {
+        try { a(); }
+        catch (Exception x) { Log("Error", "", what + ": " + (x.InnerException ?? x).Message); }
+    }
+
+    void Loop() {
+        Try("Startup check", () => { AutoStart = Win.AutoStartOn(); });
+        if (GuardOn) Try("Decoy guard", StartGuard);
+        for (int tick = 0; !quit; tick++) {
+            bool slow = tick % 6 == 0;
+            try { Check(slow); Ready = true; }
+            catch (Exception x) { if (slow) Log("Error", "", "Protection check: " + (x.InnerException ?? x).Message); }
+            Notify();
+            for (int i = 0; i < 25 && !quit; i++) Thread.Sleep(200);
+        }
+    }
+
+    // Runs every 5 seconds; slower checks (Defender, Startup, drift/tamper checks) every 30 seconds.
+    void Check(bool slow) {
+        FirewallOn = Win.FirewallOn();
+        FirewallKnown = true;
+        if (!FirewallOn && !fwWasOff) Log("Alert", "", "Windows Firewall is off.");
+        fwWasOff = !FirewallOn;
+        if (KeepOn && !FirewallOn) {
+            Win.TurnFirewallOn();
+            FirewallOn = Win.FirewallOn();
+            Log(FirewallOn ? "Fixed" : "Error", "", FirewallOn ? "Turned Windows Firewall back on." : "Could not turn Windows Firewall back on.");
+            fwWasOff = !FirewallOn;
+        }
+        if (BlockInbound && Win.InboundState() != "1,1,1") {
+            Win.SetInbound("1,1,1");
+            Log("Fixed", "", "Something allowed incoming connections. Blocked them again.");
+        }
+
+        List<NetRow> net = Win.Network();
+        var open = net.Where(Logic.IsOpenPort).GroupBy(Logic.PortKey, StringComparer.OrdinalIgnoreCase).ToList();
+        OpenPorts = open.Count;
+        bool changed = false;
+
+        lock (gate) {
+            bool firstPorts = knownPorts.Count == 0;
+            foreach (var g in open) {
+                if (!knownPorts.Contains(g.Key, StringComparer.OrdinalIgnoreCase)) {
+                    knownPorts.Add(g.Key);
+                    changed = true;
+                    if (!firstPorts) {
+                        NetRow r = g.First();
+                        Log("Alert", r.Path, r.Name + " opened " + r.Proto + " port " + r.LocalPort + " to the network.");
+                    }
+                }
+            }
+        }
+
+        if (slow) {
+            Av = Win.Defender();
+            bool off = Av.Known && !Av.On && Av.OtherAv == "";
+            if (off && !avWasOff) {
+                Log("Alert", "", Av.Tamper
+                    ? "Microsoft Defender real-time protection is off. Windows Tamper Protection prevents automatic re-enabling — open Windows Security."
+                    : "Microsoft Defender real-time protection is off.");
+                avTamperAlerted = Av.Tamper;
+            }
+            if (KeepOn && off) {
+                if (Av.Tamper) {
+                    if (!avTamperAlerted) {
+                        Log("Alert", "", "Tamper Protection blocked DecoyGuard from turning Defender back on. Re-enable it in Windows Security.");
+                        avTamperAlerted = true;
+                    }
+                } else if ((DateTime.Now - lastRepair).TotalSeconds > 60) {
+                    lastRepair = DateTime.Now;
+                    Win.TurnDefenderOn();
+                    Av = Win.Defender();
+                    if (Av.On) Log("Fixed", "", "Turned Defender real-time protection back on.");
+                    else if (!avWasOff) Log("Error", "", "Defender could not be turned back on. Open Windows Security and check it now.");
+                }
+            }
+            if (!off) avTamperAlerted = false;
+            avWasOff = off;
+
+            List<StartupItem> startup = Win.Startup();
+            lock (gate) {
+                bool firstS = knownStartup.Count == 0;
+                foreach (StartupItem s in startup) {
+                    if (!knownStartup.Contains(s.Key, StringComparer.OrdinalIgnoreCase)) {
+                        knownStartup.Add(s.Key);
+                        changed = true;
+                        if (!firstS) Log("Alert", s.TargetPath != "" ? s.TargetPath : s.Path, "'" + s.Name + "' was added to " + s.Where + ".");
+                    }
+                }
+            }
+
+            if (GuardOn) {
+                CheckAndRepairDrift();
+            }
+        }
+
+        if (changed) Save();
+    }
+
+    void CheckAndRepairDrift() {
+        bool ok = true;
+        if (!Win.IsFileAuditOn(auditCheckFile)) {
+            ok = false;
+            try {
+                Win.EnableAudit(auditFile);
+                ok = Win.IsFileAuditOn(auditCheckFile);
+                if (ok) Log("Fixed", "", "Windows file auditing had been turned off. Re-enabled it automatically.");
+                else Log("Error", "", "Windows file auditing is off and could not be re-enabled.");
+            } catch (Exception x) {
+                Log("Error", "", "Could not restore file auditing: " + x.Message);
+            }
+        }
+
+        List<string> curDecoys = GetDecoys();
+        List<string> curCustom = GetCustomDecoys();
+        foreach (string d in curDecoys) {
+            if (!File.Exists(d)) {
+                bool isCustom = curCustom.Contains(d, StringComparer.OrdinalIgnoreCase);
+                if (!isCustom) {
+                    try {
+                        WriteDecoyFile(d, new Random());
+                        Win.WatchFile(d, false, true);
+                        File.SetAttributes(d, FileAttributes.Hidden | FileAttributes.Archive);
+                        Log("Fixed", "", "Recreated missing decoy file: " + Path.GetFileName(d));
+                    } catch { ok = false; }
+                } else {
+                    ok = false;
+                }
+            } else if (!Win.HasAuditRule(d)) {
+                try {
+                    Win.WatchFile(d, false, true);
+                    Log("Fixed", "", "Restored audit rule on decoy: " + Path.GetFileName(d));
+                } catch { ok = false; }
+            }
+        }
+
+        // Rescan browser profiles in case a browser was installed, added a profile, or recreated Cookies/Login Data.
+        List<BrowserWatch> latest = FindBrowserFiles();
+        int repaired = 0;
+        foreach (BrowserWatch b in latest) {
+            if (!Win.HasAuditRule(b.Path)) {
+                try { Win.WatchFile(b.Path, true, true); repaired++; } catch { ok = false; }
+            }
+        }
+        lock (gate) { browserFiles = latest; }
+        if (repaired > 0) Log("Fixed", "", "Applied auditing to " + repaired + " new or recreated browser credential file(s).");
+
+        AuditHealthy = ok;
+    }
+
+    public void RepairGuard() {
+        if (!GuardOn) {
+            SetGuard(true);
+            return;
+        }
+        CheckAndRepairDrift();
+        lock (gate) {
+            if (watcher == null) {
+                watcher = Win.StartWatcher(OnXml, m => Log("Error", "", "Log watcher: " + m));
+            }
+        }
+        Log("Info", "", "Decoy guard health check and repair completed.");
+    }
+
+    // ---- Decoy generation ----
+    static readonly string[] SeedWords = {
+        "anchor", "badge", "breeze", "canyon", "cipher", "copper", "cradle", "dagger",
+        "desert", "ember", "falcon", "forest", "garden", "harbor", "horizon", "island",
+        "jungle", "lantern", "meadow", "mirror", "nebula", "nectar", "orbit", "paddle",
+        "pepper", "quartz", "rabbit", "ribbon", "saddle", "shadow", "silver", "spruce",
+        "sunset", "temple", "timber", "tunnel", "valley", "velvet", "walnut", "winter"
+    };
+
+    static string Junk(Random r, int len) {
+        const string c = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+        return new string(Enumerable.Range(0, len).Select(i => c[r.Next(c.Length)]).ToArray());
+    }
+
+    static string FakeMnemonic(Random r) {
+        var words = new string[12];
+        for (int i = 0; i < 12; i++) words[i] = SeedWords[r.Next(SeedWords.Length)];
+        return string.Join(" ", words);
+    }
+
+    static string DecoyContentForName(string path, Random r) {
+        string name = (Path.GetFileName(path) ?? "").ToLowerInvariant();
+        if (name.Contains("seed") || name.Contains("wallet")) {
+            return "Main Vault Recovery Backup\r\n" +
+                "Network: BTC / ETH\r\n" +
+                "Recovery phrase:\r\n" + FakeMnemonic(r) + "\r\n" +
+                "PIN: " + r.Next(100000, 999999) + "\r\n";
+        }
+        if (name.EndsWith(".csv")) {
+            return "name,url,username,password,note\r\n" +
+                "Primary Mail,https://accounts.google.com,owner.backup@mail.local," + Junk(r, 16) + ",2FA enabled\r\n" +
+                "Cloud Console,https://console.aws.amazon.com,ops-admin," + Junk(r, 20) + ",Billing\r\n" +
+                "Banking Portal,https://online.chase.com,j.miller84," + Junk(r, 14) + ",Checking\r\n";
+        }
+        if (name.Contains("private_key") || name.Contains("ssh")) {
+            return "-----BEGIN OPENSSH PRIVATE KEY-----\r\n" +
+                Junk(r, 64) + "\r\n" +
+                Junk(r, 64) + "\r\n" +
+                Junk(r, 48) + "\r\n" +
+                "-----END OPENSSH PRIVATE KEY-----\r\n";
+        }
+        return "Two-Factor Recovery Codes\r\n" +
+            "-------------------------\r\n" +
+            "Account: primary-admin\r\n" +
+            Junk(r, 5) + "-" + Junk(r, 5) + "\r\n" +
+            Junk(r, 5) + "-" + Junk(r, 5) + "\r\n" +
+            Junk(r, 5) + "-" + Junk(r, 5) + "\r\n" +
+            Junk(r, 5) + "-" + Junk(r, 5) + "\r\n" +
+            "API token: dg_" + Junk(r, 28) + "\r\n";
+    }
+
+    static void WriteDecoyFile(string path, Random r) {
+        string parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
+        File.WriteAllText(path, DecoyContentForName(path, r), Encoding.UTF8);
+    }
+
+    void StartGuard() {
+        lock (gate) {
+            if (watcher != null) return;
+            Win.EnableAudit(auditFile);
+
+            var r = new Random();
+            // Keep existing v2.1 decoys intact if they already exist on disk.
+            if (decoys.Count == 0) {
+                string docs = Win.DocumentsDir();
+                string desk = Win.DesktopDir();
+                string down = Win.DownloadsDir();
+                string pics = Win.PicturesDir();
+
+                var plan = new[] {
+                    new[] { docs, "00_Account_Recovery_Codes.txt" },
+                    new[] { desk, "00_Wallet_Seed_Backup.txt" },
+                    new[] { down, "00_Saved_Logins_Export.csv" },
+                    new[] { pics, "00_Private_Keys_Backup.txt" }
+                };
+
+                foreach (string[] p in plan) {
+                    if (string.IsNullOrEmpty(p[0]) || !Directory.Exists(p[0])) continue;
+                    string path = Path.Combine(p[0], p[1]);
+                    for (int n = 2; File.Exists(path) && !decoys.Contains(path, StringComparer.OrdinalIgnoreCase); n++) {
+                        path = Path.Combine(p[0], Path.GetFileNameWithoutExtension(p[1]) + "_" + n + Path.GetExtension(p[1]));
+                    }
+                    Try("Decoy " + p[1], () => {
+                        if (!File.Exists(path)) WriteDecoyFile(path, r);
+                        if (!decoys.Contains(path, StringComparer.OrdinalIgnoreCase)) decoys.Add(path);
+                        Win.WatchFile(path, false, true);
+                        File.SetAttributes(path, FileAttributes.Hidden | FileAttributes.Archive);
+                    });
+                }
+                Save();
+            } else {
+                foreach (string d in decoys.ToList()) {
+                    bool isCustom = customDecoys.Contains(d, StringComparer.OrdinalIgnoreCase);
+                    Try("Decoy " + Path.GetFileName(d), () => {
+                        if (!File.Exists(d) && !isCustom) {
+                            WriteDecoyFile(d, r);
+                            File.SetAttributes(d, FileAttributes.Hidden | FileAttributes.Archive);
+                        }
+                        if (File.Exists(d)) Win.WatchFile(d, false, true);
+                    });
+                }
+            }
+
+            browserFiles = FindBrowserFiles();
+            foreach (BrowserWatch b in browserFiles) {
+                Try("Browser file", () => Win.WatchFile(b.Path, true, true));
+            }
+            if (decoys.Count == 0 && browserFiles.Count == 0) throw new Exception("There was nothing to watch.");
+
+            watcher = Win.StartWatcher(OnXml, m => Log("Error", "", "Log watcher: " + m));
+            AuditHealthy = true;
+        }
+        Log("Info", "", "Watching " + DecoyCount + " decoy file(s) and " + BrowserFileCount + " browser credential file(s).");
+    }
+
+    public List<BrowserWatch> FindBrowserFiles() {
+        var found = new List<BrowserWatch>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        Action<string, string> add = (path, family) => {
+            if (!File.Exists(path)) return;
+            string np = Logic.NormalizePath(path);
+            if (seen.Add(np)) found.Add(new BrowserWatch { Path = np, Family = family });
+        };
+
+        List<string> profiles = Win.GetInteractiveUserProfiles();
+        var chromiumDefs = new[] {
+            new[] { "chrome", @"AppData\Local\Google\Chrome\User Data" },
+            new[] { "edge", @"AppData\Local\Microsoft\Edge\User Data" },
+            new[] { "brave", @"AppData\Local\BraveSoftware\Brave-Browser\User Data" },
+            new[] { "vivaldi", @"AppData\Local\Vivaldi\User Data" },
+            new[] { "opera", @"AppData\Roaming\Opera Software\Opera Stable" },
+            new[] { "opera", @"AppData\Roaming\Opera Software\Opera GX Stable" }
+        };
+        string[] chromiumFiles = { "Local State", "Login Data", "Login Data For Account", "Web Data", @"Network\Cookies", "Cookies" };
+        string[] firefoxFiles = { "logins.json", "key4.db", "cookies.sqlite" };
+
+        foreach (string userRoot in profiles) {
+            foreach (string[] def in chromiumDefs) {
+                string family = def[0];
+                string root = Path.Combine(userRoot, def[1]);
+                if (!Directory.Exists(root)) continue;
+
+                // Top-level Local State / direct Opera profile files
+                add(Path.Combine(root, "Local State"), family);
+                foreach (string fn in chromiumFiles) add(Path.Combine(root, fn), family);
+
+                try {
+                    foreach (string prof in Directory.GetDirectories(root)) {
+                        string nm = Path.GetFileName(prof) ?? "";
+                        if (nm == "Default" || nm.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase)) {
+                            foreach (string fn in chromiumFiles) add(Path.Combine(prof, fn), family);
+                        }
+                    }
+                } catch { }
+            }
+
+            // Firefox profiles
+            string ffRoot = Path.Combine(userRoot, @"AppData\Roaming\Mozilla\Firefox\Profiles");
+            if (Directory.Exists(ffRoot)) {
+                try {
+                    foreach (string prof in Directory.GetDirectories(ffRoot)) {
+                        foreach (string fn in firefoxFiles) add(Path.Combine(prof, fn), "firefox");
+                    }
+                } catch { }
+            }
+        }
+
+        return found;
+    }
+
+    public List<DecoyStatus> GetDecoyStatuses() {
+        List<string> list = GetDecoys();
+        List<string> cust = GetCustomDecoys();
+        var result = new List<DecoyStatus>();
+        foreach (string d in list) {
+            bool exists = File.Exists(d);
+            result.Add(new DecoyStatus {
+                Path = d,
+                IsCustom = cust.Contains(d, StringComparer.OrdinalIgnoreCase),
+                Exists = exists,
+                Audited = exists && Win.HasAuditRule(d)
+            });
+        }
+        return result;
+    }
+
+    void OnXml(string xml) {
+        FileAccessEvent e = Logic.ParseEvent(xml);
+        if (e != null) Handle(e);
+    }
+
+    public void Handle(FileAccessEvent e) {
+        if (e == null) return;
+        SigInfo sig = Win.CheckSignature(e.ProgramPath);
+        List<string> decSnap, trustSnap;
+        List<BrowserWatch> bwSnap;
+        lock (gate) {
+            decSnap = new List<string>(decoys);
+            trustSnap = new List<string>(trusted);
+            bwSnap = new List<BrowserWatch>(browserFiles);
+        }
+
+        Verdict v = Logic.Decide(e, decSnap, bwSnap, trustSnap, sig, StopMode, Process.GetCurrentProcess().Id, F);
+        if (v == Verdict.Ignore) return;
+
+        lock (recent) {
+            if (recent.Count > 256) {
+                DateTime cutoff = DateTime.Now.AddMinutes(-5);
+                var expired = recent.Where(kv => kv.Value < cutoff).Select(kv => kv.Key).ToList();
+                foreach (string k in expired) recent.Remove(k);
+            }
+            string key = e.Pid + "|" + e.ProgramPath + "|" + e.File + "|" + v;
+            DateTime t;
+            if (recent.TryGetValue(key, out t) && (DateTime.Now - t).TotalSeconds < (v == Verdict.Stop ? 5 : 60)) return;
+            recent[key] = DateTime.Now;
+        }
+
+        ProcInfo pi = Win.GetProcInfo(e.Pid);
+        string sha = Win.Sha256(e.ProgramPath);
+        string pubText = sig.Status == SigStatus.Unsigned ? "Unsigned" : (sig.Status.ToString() + (string.IsNullOrEmpty(sig.Publisher) ? "" : ": " + sig.Publisher));
+        string fileName = Path.GetFileName(e.File);
+        if (string.IsNullOrEmpty(fileName)) fileName = e.File;
+        string what = e.AccessText + " '" + fileName + "'";
+
+        var row = new LogRow {
+            Time = DateTime.Now,
+            Program = e.ProgramPath,
+            File = e.File,
+            Access = e.AccessText,
+            User = e.UserName,
+            CommandLine = pi.CommandLine,
+            ParentPath = pi.ParentPath,
+            Publisher = pubText,
+            Sha256 = sha,
+            Pid = e.Pid
+        };
+
+        if (v == Verdict.Alert) {
+            row.Kind = "Alert";
+            row.Text = what + ". Alert only — nothing was stopped.";
+            EmitLog(row);
+            return;
+        }
+
+        string done;
+        try { done = Win.Kill(e.Pid, e.ProgramPath); }
+        catch (Exception x) { done = "KILL FAILED: " + x.Message; }
+
+        if (Logic.Same(e.ProgramPath, Win.Me)) {
+            done += ", not firewall-blocked (DecoyGuard self-test)";
+        } else if (Logic.IsWindowsSystemBin(e.ProgramPath, F)) {
+            done += ", not blocked (Windows system binary)";
+        } else {
+            try { Win.Block(e.ProgramPath); done += ", internet blocked"; }
+            catch (Exception x) { done += ", BLOCK FAILED: " + (x.InnerException ?? x).Message; }
+        }
+
+        row.Kind = "Stopped";
+        row.Text = what + ": " + done + ".";
+        EmitLog(row);
+    }
+
+    // ---- Switches & Management (called on a worker thread) ----
+    public void SetGuard(bool on) {
+        if (on) {
+            StartGuard();
+            GuardOn = true;
+            Save();
+        } else {
+            List<string> decSnap;
+            List<BrowserWatch> bwSnap;
+            lock (gate) {
+                if (watcher != null) { watcher.Dispose(); watcher = null; }
+                GuardOn = false;
+                decSnap = new List<string>(decoys);
+                bwSnap = new List<BrowserWatch>(browserFiles);
+            }
+            // Clean teardown: remove SACLs and restore auditpol so the Security Event Log isn't flooded while off.
+            foreach (string d in decSnap) Try("Remove decoy audit", () => Win.WatchFile(d, false, false));
+            foreach (BrowserWatch b in bwSnap) Try("Remove browser audit", () => Win.WatchFile(b.Path, true, false));
+            Try("Restore audit policy", () => Win.RestoreAudit(auditFile));
+            Save();
+            Log("Info", "", "Decoy guard turned off. Audit rules removed and Security log auditing restored.");
+        }
+    }
+
+    public void SetStopMode(bool on) {
+        StopMode = on;
+        Save();
+        Log("Info", "", on ? "Rapid response enabled: untrusted programs touching watched files will be frozen, killed, and blocked." : "Alert only. Nothing will be killed.");
+    }
+
+    public void SetKeepOn(bool on) {
+        KeepOn = on;
+        Save();
+        Log("Info", "", on ? "Firewall and Defender will be kept on." : "No longer keeping Firewall and Defender on.");
+    }
+
+    public void SetBlockInbound(bool on) {
+        if (on) {
+            if (!BlockInbound) inboundBefore = Win.InboundState();
+            Win.SetInbound("1,1,1");
+            BlockInbound = true;
+        } else {
+            BlockInbound = false;
+            Win.SetInbound(string.IsNullOrEmpty(inboundBefore) ? "0,0,0" : inboundBefore);
+        }
+        Save();
+        Log("Info", "", on ? "All incoming connections are blocked." : "Incoming connections are restored.");
+    }
+
+    public void SetAutoStart(bool on) {
+        Win.SetAutoStart(on, dir);
+        AutoStart = on;
+        Log("Info", "", on ? "Will start with Windows." : "Will not start with Windows.");
+    }
+
+    public void Trust(string p) {
+        string np = Logic.NormalizePath(p);
+        if (string.IsNullOrEmpty(np)) return;
+        lock (gate) {
+            if (!trusted.Contains(np, StringComparer.OrdinalIgnoreCase)) trusted.Add(np);
+        }
+        Save();
+        Log("Info", np, "Trusted. It may open watched files.");
+    }
+
+    public void Untrust(string p) {
+        string np = Logic.NormalizePath(p);
+        lock (gate) {
+            trusted.RemoveAll(x => Logic.Same(x, np));
+        }
+        Save();
+        Log("Info", np, "Removed from trusted apps.");
+    }
+
+    public void AddCustomDecoy(string path) {
+        string np = Logic.NormalizePath(path);
+        if (string.IsNullOrEmpty(np) || !File.Exists(np)) throw new Exception("Selected decoy file does not exist.");
+        lock (gate) {
+            if (!decoys.Contains(np, StringComparer.OrdinalIgnoreCase)) decoys.Add(np);
+            if (!customDecoys.Contains(np, StringComparer.OrdinalIgnoreCase)) customDecoys.Add(np);
+        }
+        if (GuardOn) {
+            Win.EnableAudit(auditFile);
+            Win.WatchFile(np, false, true);
+        }
+        Save();
+        Log("Info", np, "Added custom decoy file to watch list.");
+    }
+
+    public void RemoveDecoy(string path, bool deleteFile) {
+        string np = Logic.NormalizePath(path);
+        Try("Remove decoy audit", () => Win.WatchFile(np, false, false));
+        lock (gate) {
+            decoys.RemoveAll(x => Logic.Same(x, np));
+            customDecoys.RemoveAll(x => Logic.Same(x, np));
+        }
+        if (deleteFile && File.Exists(np)) {
+            File.Delete(np);
+        }
+        Save();
+        Log("Info", np, deleteFile ? "Removed and deleted decoy file." : "Stopped watching decoy file.");
+    }
+
+    public void Block(string p) { Win.Block(p); Log("Info", p, "Internet blocked."); }
+    public void Unblock(string p) { bool ok = Win.Unblock(p); Log("Info", p, ok ? "Internet unblocked." : "This program was not blocked."); }
+    public void UnblockAll() {
+        List<string> all = Win.Blocked();
+        foreach (string p in all) Win.Unblock(p);
+        Log("Info", "", "Unblocked " + all.Count + " program(s).");
+    }
+    public void KillProgram(int pid, string p) { Log("Info", p, "Closed by user: " + Win.Kill(pid, p) + "."); }
+
+    public void Cut() {
+        List<string> ids = Win.CutInternet();
+        if (ids.Count == 0) throw new Exception("No active network adapter could be turned off.");
+        lock (gate) {
+            cutAdapters = cutAdapters.Union(ids, StringComparer.OrdinalIgnoreCase).Where(x => !string.IsNullOrEmpty(x)).ToList();
+        }
+        Save();
+        Log("Info", "", "This PC is disconnected from the internet.");
+    }
+
+    public void Reconnect() {
+        List<string> pending;
+        lock (gate) { pending = new List<string>(cutAdapters); }
+        List<string> remaining = Win.Reconnect(pending);
+        lock (gate) { cutAdapters = remaining; }
+        Save();
+        if (remaining.Count > 0) throw new Exception("Some adapters did not turn on. Enable them in Settings > Network.");
+        Log("Info", "", "This PC is connected again.");
+    }
+
+    public void RemoveEverything() {
+        SetGuard(false);
+        if (GetCutAdapters().Count > 0) Try("Reconnect", Reconnect);
+        if (BlockInbound) Try("Incoming connections", () => SetBlockInbound(false));
+        KeepOn = false;
+        StopMode = false;
+
+        foreach (BrowserWatch b in FindBrowserFiles()) Try("Browser file", () => Win.WatchFile(b.Path, true, false));
+        List<string> curDecoys = GetDecoys();
+        List<string> curCustom = GetCustomDecoys();
+        foreach (string d in curDecoys) {
+            bool isCustom = curCustom.Contains(d, StringComparer.OrdinalIgnoreCase);
+            Try("Decoy", () => {
+                Win.WatchFile(d, false, false);
+                if (!isCustom && File.Exists(d)) File.Delete(d);
+            });
+        }
+        foreach (string p in Win.Blocked()) Try("Unblock", () => Win.Unblock(p));
+        Try("Audit setting", () => Win.RestoreAudit(auditFile));
+        Try("Startup task", () => SetAutoStart(false));
+
+        lock (gate) {
+            decoys = new List<string>();
+            customDecoys = new List<string>();
+            trusted = new List<string>();
+            knownPorts = new List<string>();
+            knownStartup = new List<string>();
+        }
+        Save();
+        Log("Info", "", "Removed decoys, firewall blocks, audit rules, and settings.");
+    }
+
+    // Launches DecoyGuard itself with --test-read (no self-copying to ProgramData).
+    public void Test() {
+        List<string> cur = GetDecoys();
+        if (!Watching || cur.Count == 0) throw new Exception("Turn on Decoy guard first.");
+        string target = cur[0];
+        Process.Start(new ProcessStartInfo(Win.Me, "--test-read \"" + target + "\"") { UseShellExecute = false, CreateNoWindow = true });
+        Log("Info", "", "Self-test started: a benign test process is reading '" + Path.GetFileName(target) + "'.");
+    }
+}
+}

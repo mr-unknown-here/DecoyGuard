@@ -1,0 +1,1163 @@
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+
+namespace DecoyGuard {
+public class DefenderInfo {
+    public bool Known;
+    public bool On;
+    public string OtherAv = "";
+    public int SignatureAge = -1;
+    public bool Tamper;
+}
+
+public class ProcInfo {
+    public int Pid;
+    public int ParentPid;
+    public string Path = "";
+    public string ParentPath = "";
+    public string CommandLine = "";
+}
+
+// Everything that talks to Windows. DecoyGuard opens no listening port and contacts no remote server.
+public static class Win {
+    public const string FileAudit = "{0CCE921D-69AE-11D9-BED3-505054503030}";
+    const string Group = "DecoyGuard";
+    const string TaskName = "DecoyGuard";
+    static readonly int[] Profiles = { 1, 2, 4 }; // domain, private, public
+
+    static readonly Guid FolderDocuments = new Guid("FDD39AD0-238F-46AF-ADB4-6C85480369C7");
+    static readonly Guid FolderDesktop = new Guid("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
+    static readonly Guid FolderDownloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+    static readonly Guid FolderPictures = new Guid("33E28130-4E1E-4676-835A-98395C3BC3BB");
+
+    [DllImport("shell32.dll")]
+    static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
+
+    static string KnownFolder(Guid id, string fallback) {
+        IntPtr ptr = IntPtr.Zero;
+        try {
+            if (SHGetKnownFolderPath(ref id, 0, IntPtr.Zero, out ptr) == 0 && ptr != IntPtr.Zero) {
+                string s = Marshal.PtrToStringUni(ptr);
+                if (!string.IsNullOrEmpty(s)) return s;
+            }
+        } catch {
+        } finally {
+            if (ptr != IntPtr.Zero) Marshal.FreeCoTaskMem(ptr);
+        }
+        return fallback;
+    }
+
+    public static string DocumentsDir() { return KnownFolder(FolderDocuments, Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)); }
+    public static string DesktopDir() { return KnownFolder(FolderDesktop, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)); }
+    public static string DownloadsDir() { return KnownFolder(FolderDownloads, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")); }
+    public static string PicturesDir() { return KnownFolder(FolderPictures, Environment.GetFolderPath(Environment.SpecialFolder.MyPictures)); }
+
+    public static Folders Folders() {
+        return new Folders {
+            Windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            ProgramData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            ProgramFiles = Environment.GetEnvironmentVariable("ProgramW6432") ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            ProgramFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            AppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            UserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        };
+    }
+
+    // Returns the current user profile plus the interactive explorer.exe owner's profile (handles Standard User + UAC Admin).
+    public static List<string> GetInteractiveUserProfiles() {
+        var profiles = new List<string>();
+        string current = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(current) && Directory.Exists(current)) profiles.Add(Logic.NormalizePath(current));
+
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\cimv2", "SELECT ProcessId FROM Win32_Process WHERE Name='explorer.exe'")) {
+                var mo = o as ManagementObject;
+                if (mo == null) continue;
+                try {
+                    object[] outSid = new object[1];
+                    uint rc = Convert.ToUInt32(mo.InvokeMethod("GetOwnerSid", outSid));
+                    if (rc != 0 || outSid[0] == null) continue;
+                    string sid = outSid[0].ToString();
+                    using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid)) {
+                        if (key == null) continue;
+                        string path = key.GetValue("ProfileImagePath") as string;
+                        if (!string.IsNullOrEmpty(path)) {
+                            string expanded = Logic.NormalizePath(Environment.ExpandEnvironmentVariables(path));
+                            if (Directory.Exists(expanded) && !profiles.Any(p => Logic.Same(p, expanded))) {
+                                profiles.Add(expanded);
+                            }
+                        }
+                    }
+                } catch { }
+            }
+        } catch { }
+        return profiles;
+    }
+
+    public static string Sys(string exe) {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), exe);
+    }
+
+    public static int Run(string exe, string args, int timeoutMs = 60000) {
+        var psi = new ProcessStartInfo(exe, args);
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        using (var p = Process.Start(psi)) {
+            if (p == null) return -1;
+            if (timeoutMs < 0) p.WaitForExit();
+            else if (!p.WaitForExit(timeoutMs)) {
+                try { p.Kill(); } catch { }
+                return -1;
+            }
+            return p.ExitCode;
+        }
+    }
+
+    public static string PrepareStateDir() {
+        string dir = Path.Combine(Folders().ProgramData, "DecoyGuard");
+        Directory.CreateDirectory(dir);
+        // Only Administrators and SYSTEM may read or modify decoys, trusted apps, settings, and logs.
+        Run(Sys("icacls.exe"), "\"" + dir + "\" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F");
+        return dir;
+    }
+
+    // Secure single-instance handle so non-admin processes cannot squat on the name and block DecoyGuard from starting.
+    public static EventWaitHandle CreateSingleInstanceEvent(out bool createdNew) {
+        var sec = new EventWaitHandleSecurity();
+        sec.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), EventWaitHandleRights.FullControl, AccessControlType.Allow));
+        sec.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), EventWaitHandleRights.FullControl, AccessControlType.Allow));
+        try {
+            return new EventWaitHandle(false, EventResetMode.AutoReset, @"Global\DecoyGuard.Show.v3", out createdNew, sec);
+        } catch {
+            return new EventWaitHandle(false, EventResetMode.AutoReset, @"DecoyGuard.Show.v3", out createdNew, sec);
+        }
+    }
+
+    // ---- File auditing ----
+    public static void EnableAudit(string backup) {
+        if (!File.Exists(backup) && Run(Sys("auditpol.exe"), "/backup /file:\"" + backup + "\"") != 0)
+            throw new Exception("Could not save the current audit settings.");
+        if (Run(Sys("auditpol.exe"), "/set /subcategory:" + FileAudit + " /success:enable") != 0)
+            throw new Exception("Could not turn on Windows file auditing.");
+    }
+
+    public static void RestoreAudit(string backup) {
+        if (!File.Exists(backup)) return;
+        try {
+            if (!Logic.AuditWasOn(File.ReadAllLines(backup), FileAudit))
+                Run(Sys("auditpol.exe"), "/set /subcategory:" + FileAudit + " /success:disable");
+        } finally {
+            try { File.Delete(backup); } catch { }
+        }
+    }
+
+    public static bool IsFileAuditOn(string tempCheckFile) {
+        try {
+            if (File.Exists(tempCheckFile)) File.Delete(tempCheckFile);
+            if (Run(Sys("auditpol.exe"), "/backup /file:\"" + tempCheckFile + "\"") != 0) return false;
+            if (!File.Exists(tempCheckFile)) return false;
+            return Logic.AuditWasOn(File.ReadAllLines(tempCheckFile), FileAudit);
+        } catch {
+            return false;
+        } finally {
+            try { if (File.Exists(tempCheckFile)) File.Delete(tempCheckFile); } catch { }
+        }
+    }
+
+    public static bool HasAuditRule(string path) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+        try {
+            var world = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+            var acl = File.GetAccessControl(path, AccessControlSections.Audit);
+            AuthorizationRuleCollection rules = acl.GetAuditRules(true, false, typeof(SecurityIdentifier));
+            foreach (FileSystemAuditRule r in rules) {
+                if (r.IdentityReference.Equals(world) && (r.AuditFlags & AuditFlags.Success) != 0) {
+                    if ((r.FileSystemRights & FileSystemRights.ReadData) != 0) return true;
+                }
+            }
+            return false;
+        } catch {
+            return false;
+        }
+    }
+
+    public static void WatchFile(string path, bool readsOnly, bool on) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        var rights = readsOnly
+            ? FileSystemRights.ReadData
+            : FileSystemRights.ReadData | FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete;
+        var world = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var acl = File.GetAccessControl(path, AccessControlSections.Audit);
+        if (on) {
+            var rule = new FileSystemAuditRule(world, rights, AuditFlags.Success);
+            acl.RemoveAuditRuleAll(new FileSystemAuditRule(world, FileSystemRights.FullControl, AuditFlags.Success));
+            acl.AddAuditRule(rule);
+        } else {
+            acl.RemoveAuditRuleAll(new FileSystemAuditRule(world, FileSystemRights.FullControl, AuditFlags.Success));
+        }
+        File.SetAccessControl(path, acl);
+    }
+
+    public static IDisposable StartWatcher(Action<string> onXml, Action<string> onError) {
+        var w = new EventLogWatcher(new EventLogQuery("Security", PathType.LogName, "*[System[(EventID=4663)]]"));
+        w.EventRecordWritten += (s, e) => {
+            try {
+                if (e.EventException != null) { onError(e.EventException.Message); return; }
+                if (e.EventRecord != null) {
+                    using (e.EventRecord) onXml(e.EventRecord.ToXml());
+                }
+            } catch (Exception x) {
+                onError(x.Message);
+            }
+        };
+        w.Enabled = true;
+        return w;
+    }
+
+    // ---- Programs & Forensics ----
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder name, ref int size);
+    [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h);
+
+    static string PathOf(IntPtr h) {
+        var sb = new StringBuilder(2048);
+        int n = sb.Capacity;
+        return QueryFullProcessImageName(h, 0, sb, ref n) ? Logic.NormalizePath(sb.ToString()) : "";
+    }
+
+    public static string ProgramPath(int pid) {
+        if (pid <= 4) return "";
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return "";
+        try { return PathOf(h); } finally { CloseHandle(h); }
+    }
+
+    public static ProcInfo GetProcInfo(int pid) {
+        var info = new ProcInfo { Pid = pid };
+        if (pid <= 4) return info;
+        info.Path = ProgramPath(pid);
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\cimv2", "SELECT ProcessId, ParentProcessId, CommandLine, ExecutablePath FROM Win32_Process WHERE ProcessId = " + pid)) {
+                info.ParentPid = Convert.ToInt32(o["ParentProcessId"]);
+                info.CommandLine = o["CommandLine"] as string ?? "";
+                if (string.IsNullOrEmpty(info.Path)) info.Path = Logic.NormalizePath(o["ExecutablePath"] as string ?? "");
+                break;
+            }
+            if (info.ParentPid > 4) info.ParentPath = ProgramPath(info.ParentPid);
+        } catch { }
+        return info;
+    }
+
+    // Freezes first (stops sending immediately), then kills it and safe non-critical descendants.
+    public static string Kill(int pid, string expectedPath) {
+        int ownPid = Process.GetCurrentProcess().Id;
+        if (pid <= 4 || pid == ownPid) return "protected process";
+        IntPtr h = OpenProcess(0x1000 | 0x0800 | 0x0001, false, pid);
+        if (h == IntPtr.Zero) return "it had already closed or could not be opened";
+        try {
+            if (!Logic.Same(PathOf(h), expectedPath)) return "it had already closed";
+            string r = NtSuspendProcess(h) == 0 ? "frozen, " : "";
+            var kids = new List<int>();
+            try { kids = Descendants(pid); } catch { }
+            r += TerminateProcess(h, 1) ? "killed" : "KILL FAILED";
+            Folders f = Folders();
+            int kidsKilled = 0;
+            foreach (int k in kids) {
+                if (k <= 4 || k == ownPid) continue;
+                IntPtr c = OpenProcess(0x1000 | 0x0001, false, k);
+                if (c == IntPtr.Zero) continue;
+                try {
+                    string kp = PathOf(c);
+                    if (kp == "" || Logic.IsCritical(kp, f) || Logic.IsDefender(kp, f)) continue;
+                    if (TerminateProcess(c, 1)) kidsKilled++;
+                } finally {
+                    CloseHandle(c);
+                }
+            }
+            if (kidsKilled > 0) r += " (+" + kidsKilled + " child)";
+            return r;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
+    static List<int> Descendants(int root) {
+        var all = new List<Tuple<int, int, string>>();
+        foreach (ManagementBaseObject o in Query(@"root\cimv2", "SELECT ProcessId, ParentProcessId, CreationDate FROM Win32_Process")) {
+            all.Add(Tuple.Create(Convert.ToInt32(o["ProcessId"]), Convert.ToInt32(o["ParentProcessId"]), (string)o["CreationDate"] ?? ""));
+        }
+        var found = new List<int>();
+        var todo = new Queue<Tuple<int, int, string>>(all.Where(x => x.Item1 == root));
+        while (todo.Count > 0) {
+            var p = todo.Dequeue();
+            foreach (var c in all.Where(x => x.Item2 == p.Item1 && x.Item1 != p.Item1 && string.CompareOrdinal(x.Item3, p.Item3) >= 0 && !found.Contains(x.Item1) && x.Item1 != root)) {
+                found.Add(c.Item1);
+                todo.Enqueue(c);
+            }
+        }
+        return found;
+    }
+
+    static List<ManagementBaseObject> Query(string scope, string q) {
+        using (var s = new ManagementObjectSearcher(scope, q)) {
+            return s.Get().Cast<ManagementBaseObject>().ToList();
+        }
+    }
+
+    // ---- Signatures (Authenticode + Cached CRL Revocation + Windows Catalog) & SHA-256 ----
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct TrustFile {
+        public uint Size;
+        [MarshalAs(UnmanagedType.LPWStr)] public string Path;
+        public IntPtr File;
+        public IntPtr Subject;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TrustData {
+        public uint Size;
+        public IntPtr Policy;
+        public IntPtr Sip;
+        public uint Ui;
+        public uint Revocation;
+        public uint Union;
+        public IntPtr File;
+        public uint State;
+        public IntPtr StateData;
+        public IntPtr Url;
+        public uint Flags;
+        public uint Context;
+        public IntPtr Settings;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct CATALOG_INFO {
+        public uint cbStruct;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string wszCatalogFile;
+    }
+
+    [DllImport("wintrust.dll")]
+    static extern int WinVerifyTrust(IntPtr wnd, ref Guid action, ref TrustData data);
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CryptCATAdminAcquireContext2(out IntPtr phCatAdmin, ref Guid pgSubsystem, string pwszHashAlgorithm, IntPtr pStrongHashPolicy, uint dwFlags);
+
+    [DllImport("wintrust.dll", SetLastError = true)]
+    static extern bool CryptCATAdminCalcHashFromFileHandle2(IntPtr hCatAdmin, IntPtr hFile, ref uint pcbHash, byte[] pbHash, uint dwFlags);
+
+    [DllImport("wintrust.dll", SetLastError = true)]
+    static extern bool CryptCATAdminAcquireContext(out IntPtr phCatAdmin, ref Guid pgSubsystem, uint dwFlags);
+
+    [DllImport("wintrust.dll", SetLastError = true)]
+    static extern bool CryptCATAdminCalcHashFromFileHandle(IntPtr hFile, ref uint pcbHash, byte[] pbHash, uint dwFlags);
+
+    [DllImport("wintrust.dll", SetLastError = true)]
+    static extern IntPtr CryptCATAdminEnumCatalogFromHash(IntPtr hCatAdmin, byte[] pbHash, uint cbHash, uint dwFlags, ref IntPtr phPrevCatInfo);
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CryptCATCatalogInfoFromContext(IntPtr hCatInfo, ref CATALOG_INFO psCatInfo, uint dwFlags);
+
+    [DllImport("wintrust.dll", SetLastError = true)]
+    static extern bool CryptCATAdminReleaseCatalogContext(IntPtr hCatAdmin, IntPtr hCatInfo, uint dwFlags);
+
+    [DllImport("wintrust.dll", SetLastError = true)]
+    static extern bool CryptCATAdminReleaseContext(IntPtr hCatAdmin, uint dwFlags);
+
+    static readonly ConcurrentDictionary<string, SigInfo> sigCache = new ConcurrentDictionary<string, SigInfo>();
+    static readonly ConcurrentDictionary<string, string> hashCache = new ConcurrentDictionary<string, string>();
+    const int MaxCacheEntries = 2048;
+
+    static string FileCacheKey(string path) {
+        try {
+            var fi = new FileInfo(path);
+            if (!fi.Exists) return null;
+            return path.ToLowerInvariant() + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + fi.CreationTimeUtc.Ticks;
+        } catch {
+            return null;
+        }
+    }
+
+    static string ExtractSignerName(string filePath) {
+        try {
+            using (var c = new X509Certificate2(X509Certificate.CreateFromSignedFile(filePath))) {
+                return c.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+            }
+        } catch {
+            return "";
+        }
+    }
+
+    static uint VerifyFileTrust(string path) {
+        var f = new TrustFile { Size = (uint)Marshal.SizeOf(typeof(TrustFile)), Path = path };
+        IntPtr pf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TrustFile)));
+        Marshal.StructureToPtr(f, pf, false);
+        try {
+            // Revocation = 1 (WTD_REVOKE_WHOLECHAIN), Flags = 0x1000 (WTD_CACHE_ONLY_URL_RETRIEVAL) -> no outbound network calls.
+            var d = new TrustData {
+                Size = (uint)Marshal.SizeOf(typeof(TrustData)),
+                Ui = 2,
+                Revocation = 1,
+                Union = 1,
+                File = pf,
+                Flags = 0x1000
+            };
+            var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+            return unchecked((uint)WinVerifyTrust(new IntPtr(-1), ref action, ref d));
+        } finally {
+            Marshal.DestroyStructure(pf, typeof(TrustFile));
+            Marshal.FreeHGlobal(pf);
+        }
+    }
+
+    static SigInfo CheckCatalogSignature(string path) {
+        Guid driverAction = new Guid("F750E6C3-38EE-11d1-85E5-00C04FC295EE");
+        // Try SHA256 catalog first (Windows 8+), then SHA1 fallback.
+        SigInfo info = TryCatalogPass(path, ref driverAction, true);
+        if (info != null) return info;
+        return TryCatalogPass(path, ref driverAction, false);
+    }
+
+    static SigInfo TryCatalogPass(string path, ref Guid subsystem, bool sha256) {
+        IntPtr hAdmin = IntPtr.Zero;
+        IntPtr hCatInfo = IntPtr.Zero;
+        try {
+            bool okAdmin;
+            if (sha256) {
+                try { okAdmin = CryptCATAdminAcquireContext2(out hAdmin, ref subsystem, "SHA256", IntPtr.Zero, 0); }
+                catch { return null; }
+            } else {
+                okAdmin = CryptCATAdminAcquireContext(out hAdmin, ref subsystem, 0);
+            }
+            if (!okAdmin || hAdmin == IntPtr.Zero) return null;
+
+            byte[] hash = null;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                uint size = 0;
+                if (sha256) {
+                    CryptCATAdminCalcHashFromFileHandle2(hAdmin, fs.SafeFileHandle.DangerousGetHandle(), ref size, null, 0);
+                    if (size == 0) return null;
+                    hash = new byte[size];
+                    if (!CryptCATAdminCalcHashFromFileHandle2(hAdmin, fs.SafeFileHandle.DangerousGetHandle(), ref size, hash, 0)) return null;
+                } else {
+                    CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref size, null, 0);
+                    if (size == 0) return null;
+                    hash = new byte[size];
+                    if (!CryptCATAdminCalcHashFromFileHandle(fs.SafeFileHandle.DangerousGetHandle(), ref size, hash, 0)) return null;
+                }
+            }
+
+            IntPtr prev = IntPtr.Zero;
+            hCatInfo = CryptCATAdminEnumCatalogFromHash(hAdmin, hash, (uint)hash.Length, 0, ref prev);
+            if (hCatInfo == IntPtr.Zero) return null;
+
+            var catInfo = new CATALOG_INFO();
+            catInfo.cbStruct = (uint)Marshal.SizeOf(typeof(CATALOG_INFO));
+            if (!CryptCATCatalogInfoFromContext(hCatInfo, ref catInfo, 0)) return null;
+            if (string.IsNullOrEmpty(catInfo.wszCatalogFile) || !File.Exists(catInfo.wszCatalogFile)) return null;
+
+            uint trust = VerifyFileTrust(catInfo.wszCatalogFile);
+            string pub = ExtractSignerName(catInfo.wszCatalogFile);
+            if (trust == 0) {
+                return new SigInfo { Status = SigStatus.CatalogSigned, Publisher = string.IsNullOrEmpty(pub) ? "Microsoft Windows" : pub };
+            }
+            if (trust == 0x800B010CU) {
+                return new SigInfo { Status = SigStatus.Revoked, Publisher = pub };
+            }
+            return new SigInfo { Status = SigStatus.Invalid, Publisher = pub };
+        } catch {
+            return null;
+        } finally {
+            if (hCatInfo != IntPtr.Zero && hAdmin != IntPtr.Zero) CryptCATAdminReleaseCatalogContext(hAdmin, hCatInfo, 0);
+            if (hAdmin != IntPtr.Zero) CryptCATAdminReleaseContext(hAdmin, 0);
+        }
+    }
+
+    public static SigInfo CheckSignature(string path) {
+        string np = Logic.NormalizePath(path);
+        if (string.IsNullOrEmpty(np) || !File.Exists(np)) return new SigInfo { Status = SigStatus.Unsigned };
+        string key = FileCacheKey(np);
+        if (key == null) return new SigInfo { Status = SigStatus.Unsigned };
+
+        SigInfo cached;
+        if (sigCache.TryGetValue(key, out cached)) return cached;
+
+        SigInfo result;
+        try {
+            uint rc = VerifyFileTrust(np);
+            if (rc == 0) {
+                result = new SigInfo { Status = SigStatus.Valid, Publisher = ExtractSignerName(np) };
+            } else if (rc == 0x800B010CU) { // CERT_E_REVOKED
+                result = new SigInfo { Status = SigStatus.Revoked, Publisher = ExtractSignerName(np) };
+            } else if (rc == 0x80096010U || rc == 0x800B0109U) { // TRUST_E_BAD_DIGEST / CERT_E_UNTRUSTEDROOT
+                result = new SigInfo { Status = SigStatus.Invalid, Publisher = ExtractSignerName(np) };
+            } else if (rc == 0x800B0100U) { // TRUST_E_NOSIGNATURE -> check Windows Catalog
+                result = CheckCatalogSignature(np) ?? new SigInfo { Status = SigStatus.Unsigned };
+            } else if (rc == 0x80092013U || rc == 0x80092012U) {
+                // CRYPT_E_REVOCATION_OFFLINE / CRYPT_E_NO_REVOCATION_CHECK: offline cache lacked CRL; treat embedded valid sig cautiously by retrying without revocation.
+                result = new SigInfo { Status = SigStatus.Unsigned, Publisher = ExtractSignerName(np) };
+                if (TryVerifyIgnoreOfflineRevocation(np)) {
+                    result = new SigInfo { Status = SigStatus.Valid, Publisher = ExtractSignerName(np) };
+                }
+            } else {
+                result = new SigInfo { Status = SigStatus.Unsigned };
+            }
+        } catch {
+            result = new SigInfo { Status = SigStatus.Unsigned };
+        }
+
+        if (sigCache.Count > MaxCacheEntries) sigCache.Clear();
+        sigCache[key] = result;
+        return result;
+    }
+
+    static bool TryVerifyIgnoreOfflineRevocation(string path) {
+        var f = new TrustFile { Size = (uint)Marshal.SizeOf(typeof(TrustFile)), Path = path };
+        IntPtr pf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TrustFile)));
+        Marshal.StructureToPtr(f, pf, false);
+        try {
+            var d = new TrustData {
+                Size = (uint)Marshal.SizeOf(typeof(TrustData)),
+                Ui = 2,
+                Revocation = 0,
+                Union = 1,
+                File = pf,
+                Flags = 0x1010
+            };
+            var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+            return WinVerifyTrust(new IntPtr(-1), ref action, ref d) == 0;
+        } finally {
+            Marshal.DestroyStructure(pf, typeof(TrustFile));
+            Marshal.FreeHGlobal(pf);
+        }
+    }
+
+    public static string Publisher(string path) {
+        SigInfo s = CheckSignature(path);
+        return s.IsTrustedSig ? (string.IsNullOrEmpty(s.Publisher) ? "Verified" : s.Publisher) : null;
+    }
+
+    public static string Sha256(string path) {
+        string np = Logic.NormalizePath(path);
+        if (string.IsNullOrEmpty(np) || !File.Exists(np)) return "";
+        string key = FileCacheKey(np);
+        if (key == null) return "";
+        string cached;
+        if (hashCache.TryGetValue(key, out cached)) return cached;
+        try {
+            using (var sha = SHA256.Create())
+            using (var fs = new FileStream(np, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                byte[] b = sha.ComputeHash(fs);
+                var sb = new StringBuilder(64);
+                for (int i = 0; i < b.Length; i++) sb.Append(b[i].ToString("x2"));
+                string hex = sb.ToString();
+                if (hashCache.Count > MaxCacheEntries) hashCache.Clear();
+                hashCache[key] = hex;
+                return hex;
+            }
+        } catch {
+            return "";
+        }
+    }
+
+    // ---- Network ----
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr buf, ref int size, bool order, int family, int cls, uint res);
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedUdpTable(IntPtr buf, ref int size, bool order, int family, int cls, uint res);
+
+    static byte[] Table(bool tcp, int family) {
+        int size = 0;
+        for (int i = 0; i < 6; i++) {
+            IntPtr b = Marshal.AllocHGlobal(Math.Max(size, 4));
+            try {
+                uint r = tcp ? GetExtendedTcpTable(b, ref size, false, family, 5, 0) : GetExtendedUdpTable(b, ref size, false, family, 1, 0);
+                if (r == 0) { var a = new byte[size]; Marshal.Copy(b, a, 0, size); return a; }
+                if (r != 122) break;
+                size += 4096;
+            } finally {
+                Marshal.FreeHGlobal(b);
+            }
+        }
+        return new byte[4];
+    }
+
+    static string Ip(byte[] t, int o, int len) { var a = new byte[len]; Array.Copy(t, o, a, 0, len); return new IPAddress(a).ToString(); }
+    static int Port(byte[] t, int o) { return (t[o] << 8) | t[o + 1]; }
+
+    public static List<NetRow> Network() {
+        var rows = new List<NetRow>();
+        int[] fams = { 2, 23 };
+        foreach (int fam in fams) {
+            bool v4 = fam == 2;
+            byte[] t = Table(true, fam);
+            int n = BitConverter.ToInt32(t, 0);
+            int w = v4 ? 24 : 56;
+            for (int i = 0, o = 4; i < n && o + w <= t.Length; i++, o += w) {
+                int st = BitConverter.ToInt32(t, v4 ? o : o + 48);
+                if (st != 2 && st != 5 && st != 3) continue;
+                rows.Add(new NetRow {
+                    Proto = "TCP",
+                    State = st == 2 ? "Listening" : st == 5 ? "Connected" : "Connecting",
+                    Local = v4 ? Ip(t, o + 4, 4) : Ip(t, o, 16),
+                    LocalPort = Port(t, v4 ? o + 8 : o + 20),
+                    Remote = st == 2 ? "" : v4 ? Ip(t, o + 12, 4) : Ip(t, o + 24, 16),
+                    RemotePort = st == 2 ? 0 : Port(t, v4 ? o + 16 : o + 44),
+                    Pid = BitConverter.ToInt32(t, v4 ? o + 20 : o + 52)
+                });
+            }
+            t = Table(false, fam);
+            n = BitConverter.ToInt32(t, 0);
+            w = v4 ? 12 : 28;
+            for (int i = 0, o = 4; i < n && o + w <= t.Length; i++, o += w) {
+                rows.Add(new NetRow {
+                    Proto = "UDP",
+                    State = "Listening",
+                    Local = v4 ? Ip(t, o, 4) : Ip(t, o, 16),
+                    LocalPort = Port(t, v4 ? o + 4 : o + 20),
+                    Remote = "",
+                    Pid = BitConverter.ToInt32(t, v4 ? o + 8 : o + 24)
+                });
+            }
+        }
+        var names = new Dictionary<int, string>();
+        foreach (var p in Process.GetProcesses()) {
+            using (p) { names[p.Id] = p.ProcessName; }
+        }
+        var paths = new Dictionary<int, string>();
+        foreach (var r in rows) {
+            if (!paths.ContainsKey(r.Pid)) paths[r.Pid] = ProgramPath(r.Pid);
+            r.Path = paths[r.Pid];
+            string nm;
+            r.Name = r.Pid == 4 ? "Windows (System)" : (names.TryGetValue(r.Pid, out nm) ? nm : "PID " + r.Pid);
+        }
+        return rows;
+    }
+
+    // ---- Firewall ----
+    static object Com(string id) { return Activator.CreateInstance(Type.GetTypeFromProgID(id, true)); }
+    static object Get(object o, string p, params object[] a) { return o.GetType().InvokeMember(p, BindingFlags.GetProperty, null, o, a); }
+    static void Set(object o, string p, params object[] a) { o.GetType().InvokeMember(p, BindingFlags.SetProperty, null, o, a); }
+    static object Call(object o, string m, params object[] a) { return o.GetType().InvokeMember(m, BindingFlags.InvokeMethod, null, o, a); }
+
+    public static bool FirewallOn() {
+        object p = Com("HNetCfg.FwPolicy2");
+        return Profiles.All(x => (bool)Get(p, "FirewallEnabled", x));
+    }
+
+    public static void TurnFirewallOn() {
+        object p = Com("HNetCfg.FwPolicy2");
+        foreach (int x in Profiles) Set(p, "FirewallEnabled", x, true);
+    }
+
+    public static string InboundState() {
+        object p = Com("HNetCfg.FwPolicy2");
+        return string.Join(",", Profiles.Select(x => (bool)Get(p, "BlockAllInboundTraffic", x) ? "1" : "0").ToArray());
+    }
+
+    public static void SetInbound(string state) {
+        if (string.IsNullOrEmpty(state)) state = "0,0,0";
+        string[] s = state.Split(',');
+        if (s.Length < 3) s = new[] { "0", "0", "0" };
+        object p = Com("HNetCfg.FwPolicy2");
+        for (int i = 0; i < 3; i++) Set(p, "BlockAllInboundTraffic", Profiles[i], s[i].Trim() == "1");
+    }
+
+    static string RuleName(string path) { return "DecoyGuard block: " + Logic.NormalizePath(path); }
+
+    public static void Block(string path) {
+        string np = Logic.NormalizePath(path);
+        if (string.IsNullOrEmpty(np)) throw new Exception("No executable path was provided to block.");
+        Unblock(np);
+        object rules = Get(Com("HNetCfg.FwPolicy2"), "Rules");
+        int[] dirs = { 1, 2 };
+        foreach (int dir in dirs) {
+            object r = Com("HNetCfg.FWRule");
+            Set(r, "Name", RuleName(np));
+            Set(r, "ApplicationName", np);
+            Set(r, "Grouping", Group);
+            Set(r, "Direction", dir);
+            Set(r, "Action", 0);
+            Set(r, "Profiles", 0x7fffffff);
+            Set(r, "Enabled", true);
+            Call(rules, "Add", r);
+        }
+    }
+
+    public static List<string> Blocked() {
+        var list = new List<string>();
+        foreach (object r in (IEnumerable)Get(Com("HNetCfg.FwPolicy2"), "Rules")) {
+            if (string.Equals(Get(r, "Grouping") as string, Group, StringComparison.OrdinalIgnoreCase)) {
+                string app = Get(r, "ApplicationName") as string;
+                if (!string.IsNullOrEmpty(app)) list.Add(Logic.NormalizePath(app));
+            }
+        }
+        return list.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static bool Unblock(string path) {
+        string target = RuleName(path);
+        var toRemove = new List<string>();
+        object rules = Get(Com("HNetCfg.FwPolicy2"), "Rules");
+        foreach (object r in (IEnumerable)rules) {
+            string name = Get(r, "Name") as string;
+            if (!string.IsNullOrEmpty(name) && string.Equals(name, target, StringComparison.OrdinalIgnoreCase)) {
+                toRemove.Add(name);
+            }
+        }
+        foreach (string name in toRemove) {
+            try { Call(rules, "Remove", name); } catch { }
+        }
+        return toRemove.Count > 0;
+    }
+
+    // ---- Whole-PC internet kill-switch (prefers MSFT_NetAdapter to include VPN/USB/virtual NICs) ----
+    public static List<string> CutInternet() {
+        var ids = new List<string>();
+        bool usedModern = false;
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\StandardCimv2", "SELECT InterfaceGuid, Status, InterfaceOperationalStatus, Virtual FROM MSFT_NetAdapter")) {
+                var a = o as ManagementObject;
+                if (a == null) continue;
+                string guid = a["InterfaceGuid"] as string;
+                if (string.IsNullOrEmpty(guid)) continue;
+                uint opStatus = 0;
+                try { opStatus = Convert.ToUInt32(a["InterfaceOperationalStatus"]); } catch { }
+                string statusText = a["Status"] as string ?? "";
+                bool isUp = opStatus == 1 || string.Equals(statusText, "Up", StringComparison.OrdinalIgnoreCase);
+                if (!isUp) continue;
+                try {
+                    a.InvokeMethod("Disable", null);
+                    if (!ids.Contains(guid, StringComparer.OrdinalIgnoreCase)) ids.Add(guid);
+                    usedModern = true;
+                } catch { }
+            }
+        } catch { }
+
+        if (!usedModern && ids.Count == 0) {
+            foreach (ManagementBaseObject o in Query(@"root\cimv2", "SELECT * FROM Win32_NetworkAdapter WHERE PhysicalAdapter=TRUE AND NetEnabled=TRUE")) {
+                var a = o as ManagementObject;
+                if (a == null) continue;
+                string guid = a["GUID"] as string;
+                if (string.IsNullOrEmpty(guid)) continue;
+                try {
+                    if (Convert.ToInt32(a.InvokeMethod("Disable", null)) == 0 && !ids.Contains(guid, StringComparer.OrdinalIgnoreCase)) {
+                        ids.Add(guid);
+                    }
+                } catch { }
+            }
+        }
+        return ids;
+    }
+
+    public static List<string> Reconnect(IEnumerable<string> ids) {
+        var failed = (ids ?? new string[0]).Where(x => !string.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (failed.Count == 0) return failed;
+
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\StandardCimv2", "SELECT InterfaceGuid FROM MSFT_NetAdapter")) {
+                var a = o as ManagementObject;
+                if (a == null) continue;
+                string guid = a["InterfaceGuid"] as string;
+                if (string.IsNullOrEmpty(guid)) continue;
+                int idx = failed.FindIndex(x => string.Equals(x, guid, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) {
+                    try { a.InvokeMethod("Enable", null); failed.RemoveAt(idx); } catch { }
+                }
+            }
+        } catch { }
+
+        if (failed.Count > 0) {
+            foreach (ManagementBaseObject o in Query(@"root\cimv2", "SELECT * FROM Win32_NetworkAdapter WHERE GUID IS NOT NULL")) {
+                var a = o as ManagementObject;
+                if (a == null) continue;
+                string guid = a["GUID"] as string;
+                if (string.IsNullOrEmpty(guid)) continue;
+                int idx = failed.FindIndex(x => string.Equals(x, guid, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) {
+                    try {
+                        if (Convert.ToInt32(a.InvokeMethod("Enable", null)) == 0) failed.RemoveAt(idx);
+                    } catch { }
+                }
+            }
+        }
+        return failed;
+    }
+
+    // ---- Microsoft Defender ----
+    public static DefenderInfo Defender() {
+        var d = new DefenderInfo();
+        try {
+            foreach (ManagementBaseObject o in Query(@"root\Microsoft\Windows\Defender", "SELECT * FROM MSFT_MpComputerStatus")) {
+                d.Known = true;
+                d.On = (bool)o["RealTimeProtectionEnabled"];
+                d.SignatureAge = (int)Math.Min(9999u, Convert.ToUInt32(o["AntivirusSignatureAge"]));
+                try { d.Tamper = (bool)o["IsTamperProtected"]; } catch { }
+            }
+        } catch { }
+        if (!d.On) {
+            try {
+                foreach (ManagementBaseObject o in Query(@"root\SecurityCenter2", "SELECT * FROM AntiVirusProduct")) {
+                    string n = o["displayName"] as string ?? "";
+                    int state = Convert.ToInt32(o["productState"]);
+                    if (n.IndexOf("Defender", StringComparison.OrdinalIgnoreCase) < 0 && ((state >> 12) & 0xF) == 1) d.OtherAv = n;
+                }
+            } catch { }
+        }
+        return d;
+    }
+
+    static string PowerShell { get { return Sys(@"WindowsPowerShell\v1.0\powershell.exe"); } }
+
+    public static void TurnDefenderOn() {
+        Run(PowerShell, "-NoProfile -NonInteractive -Command \"Set-MpPreference -DisableRealtimeMonitoring $false\"");
+    }
+
+    public static string FindMpCmdRun() {
+        try {
+            string platRoot = Path.Combine(Folders().ProgramData, @"Microsoft\Windows Defender\Platform");
+            if (Directory.Exists(platRoot)) {
+                var dirs = Directory.GetDirectories(platRoot)
+                    .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                foreach (string d in dirs) {
+                    string candidate = Path.Combine(d, "MpCmdRun.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+        } catch { }
+        return Path.Combine(Folders().ProgramFiles, @"Windows Defender\MpCmdRun.exe");
+    }
+
+    public static int ScanWithOutput(string args, Action<string> onLine, CancellationToken ct) {
+        string exe = FindMpCmdRun();
+        if (!File.Exists(exe)) throw new Exception("Microsoft Defender command-line scanner (MpCmdRun.exe) was not found on this PC.");
+        var psi = new ProcessStartInfo(exe, args);
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+
+        using (var p = new Process { StartInfo = psi }) {
+            p.OutputDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data) && onLine != null) onLine(e.Data); };
+            p.ErrorDataReceived += (s, e) => { if (!string.IsNullOrEmpty(e.Data) && onLine != null) onLine(e.Data); };
+            if (!p.Start()) throw new Exception("Could not start Microsoft Defender scanner.");
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            while (!p.WaitForExit(250)) {
+                if (ct.IsCancellationRequested) {
+                    try { p.Kill(); } catch { }
+                    return -2;
+                }
+            }
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+
+    public static int Scan(string args) {
+        return ScanWithOutput(args, null, CancellationToken.None);
+    }
+
+    public static int OfflineScan() {
+        return Run(PowerShell, "-NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; Start-MpWDOScan\"", -1);
+    }
+
+    public static List<string[]> Threats() {
+        var l = new List<string[]>();
+        foreach (ManagementBaseObject o in Query(@"root\Microsoft\Windows\Defender", "SELECT * FROM MSFT_MpThreat")) {
+            var res = o["Resources"] as string[];
+            l.Add(new[] {
+                (string)o["ThreatName"] ?? "",
+                (bool)o["IsActive"] ? "ACTIVE" : "Handled",
+                res == null ? "" : string.Join("; ", res)
+            });
+        }
+        return l;
+    }
+
+    // ---- Startup & Persistence ----
+    static void ResolveShortcut(string lnkPath, out string target, out string args) {
+        target = lnkPath;
+        args = "";
+        try {
+            object sh = Com("WScript.Shell");
+            object link = Call(sh, "CreateShortcut", lnkPath);
+            string tp = Get(link, "TargetPath") as string;
+            string ag = Get(link, "Arguments") as string;
+            if (!string.IsNullOrEmpty(tp)) target = Logic.NormalizePath(tp);
+            if (!string.IsNullOrEmpty(ag)) args = ag.Trim();
+        } catch { }
+    }
+
+    public static List<StartupItem> Startup() {
+        var l = new List<StartupItem>();
+        RegistryHive[] hives = { RegistryHive.LocalMachine, RegistryHive.CurrentUser };
+        RegistryView[] views = { RegistryView.Registry64, RegistryView.Registry32 };
+        string[] runKeys = { "Run", "RunOnce" };
+
+        foreach (RegistryHive hive in hives) {
+            foreach (RegistryView view in views) {
+                foreach (string key in runKeys) {
+                    try {
+                        using (var b = RegistryKey.OpenBaseKey(hive, view))
+                        using (var k = b.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\" + key)) {
+                            if (k == null) continue;
+                            foreach (string n in k.GetValueNames()) {
+                                string c = Convert.ToString(k.GetValue(n)) ?? "";
+                                string prog = Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(c));
+                                string where = (hive == RegistryHive.CurrentUser ? "User registry" : "Machine registry")
+                                    + (view == RegistryView.Registry32 ? " (32-bit)" : "")
+                                    + (key == "RunOnce" ? " (once)" : "");
+                                l.Add(new StartupItem { Name = n, Command = c, Path = prog, TargetPath = prog, Where = where });
+                            }
+                        }
+                    } catch { }
+                }
+            }
+        }
+
+        // Startup folders (with .lnk resolution)
+        Environment.SpecialFolder[] folders = { Environment.SpecialFolder.Startup, Environment.SpecialFolder.CommonStartup };
+        foreach (Environment.SpecialFolder sf in folders) {
+            try {
+                string dir = Environment.GetFolderPath(sf);
+                if (!Directory.Exists(dir)) continue;
+                foreach (string x in Directory.GetFiles(dir)) {
+                    if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    string target = x;
+                    string args = "";
+                    string cmd = x;
+                    if (x.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) {
+                        ResolveShortcut(x, out target, out args);
+                        cmd = string.IsNullOrEmpty(args) ? target : "\"" + target + "\" " + args;
+                    }
+                    l.Add(new StartupItem {
+                        Name = Path.GetFileName(x),
+                        Command = cmd,
+                        Path = x,
+                        TargetPath = target,
+                        Where = sf == Environment.SpecialFolder.CommonStartup ? "All-users Startup folder" : "User Startup folder"
+                    });
+                }
+            } catch { }
+        }
+
+        // Winlogon Userinit / Shell
+        try {
+            using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (var k = b.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon")) {
+                if (k != null) {
+                    string win = Folders().Windows.TrimEnd('\\');
+                    string ui = (k.GetValue("Userinit") as string ?? "").Trim();
+                    string sh = (k.GetValue("Shell") as string ?? "").Trim();
+                    if (!string.IsNullOrEmpty(ui)) {
+                        string expectedUi = win + @"\system32\userinit.exe,";
+                        string first = ui.Split(',')[0].Trim();
+                        string resolved = string.IsNullOrEmpty(first) ? "" : Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(first));
+                        if (!string.Equals(ui, expectedUi, StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(ui.TrimEnd(','), expectedUi.TrimEnd(','), StringComparison.OrdinalIgnoreCase)) {
+                            l.Add(new StartupItem { Name = "Userinit (modified)", Command = ui, Path = resolved, TargetPath = resolved, Where = "Winlogon" });
+                        } else {
+                            l.Add(new StartupItem { Name = "Userinit", Command = ui, Path = resolved, TargetPath = resolved, Where = "Winlogon" });
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(sh)) {
+                        string resolved = string.Equals(sh, "explorer.exe", StringComparison.OrdinalIgnoreCase)
+                            ? win + @"\explorer.exe"
+                            : Logic.ProgramFromCommand(Environment.ExpandEnvironmentVariables(sh));
+                        bool isDefault = string.Equals(sh, "explorer.exe", StringComparison.OrdinalIgnoreCase)
+                            || Logic.Same(sh, win + @"\explorer.exe");
+                        l.Add(new StartupItem { Name = isDefault ? "Shell" : "Shell (modified)", Command = sh, Path = resolved, TargetPath = resolved, Where = "Winlogon" });
+                    }
+                }
+            }
+        } catch { }
+
+        // Scheduled Tasks (non-default Microsoft\Windows tasks + suspicious ones)
+        try {
+            object sched = Com("Schedule.Service");
+            Call(sched, "Connect");
+            object root = Call(sched, "GetFolder", @"\");
+            Folders f = Folders();
+            WalkTasks(root, @"\", f, l, 0);
+        } catch { }
+
+        return l;
+    }
+
+    static void WalkTasks(object folder, string folderPath, Folders f, List<StartupItem> outList, int depth) {
+        if (depth > 8 || outList.Count > 500) return;
+        try {
+            object tasks = Call(folder, "GetTasks", 0);
+            foreach (object t in (IEnumerable)tasks) {
+                try {
+                    bool enabled = (bool)Get(t, "Enabled");
+                    if (!enabled) continue;
+                    string name = Get(t, "Name") as string ?? "";
+                    string full = Get(t, "Path") as string ?? (folderPath + name);
+                    if (string.Equals(name, TaskName, StringComparison.OrdinalIgnoreCase) && string.Equals(folderPath, @"\", StringComparison.Ordinal)) {
+                        continue;
+                    }
+                    object def = Get(t, "Definition");
+                    object actions = Get(def, "Actions");
+                    foreach (object a in (IEnumerable)actions) {
+                        int type = Convert.ToInt32(Get(a, "Type"));
+                        if (type != 0) continue; // TASK_ACTION_EXEC
+                        string exe = Get(a, "Path") as string ?? "";
+                        string args = Get(a, "Arguments") as string ?? "";
+                        if (string.IsNullOrEmpty(exe)) continue;
+                        string expandedExe = Logic.NormalizePath(Environment.ExpandEnvironmentVariables(exe.Trim('"')));
+                        string fullCmd = string.IsNullOrEmpty(args) ? exe : (exe + " " + args);
+
+                        bool inMsWin = full.StartsWith(@"\Microsoft\Windows\", StringComparison.OrdinalIgnoreCase);
+                        if (inMsWin) {
+                            if (Logic.IsWindowsSystemBin(expandedExe, f) && !Logic.IsSuspiciousCommand(fullCmd)) continue;
+                        }
+                        outList.Add(new StartupItem {
+                            Name = name,
+                            Command = fullCmd,
+                            Path = expandedExe,
+                            TargetPath = expandedExe,
+                            Where = "Scheduled task (" + folderPath.TrimEnd('\\') + (folderPath == @"\" ? @"\" : "") + ")"
+                        });
+                    }
+                } catch { }
+            }
+        } catch { }
+        try {
+            object subs = Call(folder, "GetFolders", 0);
+            foreach (object sub in (IEnumerable)subs) {
+                string subPath = Get(sub, "Path") as string ?? folderPath;
+                WalkTasks(sub, subPath, f, outList, depth + 1);
+            }
+        } catch { }
+    }
+
+    public static bool AutoStartOn() {
+        return Run(Sys("schtasks.exe"), "/query /tn " + TaskName) == 0;
+    }
+
+    public static void SetAutoStart(bool on, string stateDir) {
+        if (!on) {
+            Run(Sys("schtasks.exe"), "/delete /tn " + TaskName + " /f");
+            return;
+        }
+        string exe = InstalledExe;
+        if (!File.Exists(exe)) Install();
+        string user = System.Security.SecurityElement.Escape(WindowsIdentity.GetCurrent().User.Value);
+        string xml = Path.Combine(stateDir, "task.xml");
+        File.WriteAllText(xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+            "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + "</UserId></LogonTrigger></Triggers>" +
+            "<Principals><Principal id=\"A\"><UserId>" + user + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+            "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>" +
+            "<Actions Context=\"A\"><Exec><Command>" + System.Security.SecurityElement.Escape(exe) + "</Command><Arguments>--tray</Arguments></Exec></Actions></Task>",
+            Encoding.Unicode);
+        try {
+            int r = Run(Sys("schtasks.exe"), "/create /tn " + TaskName + " /xml \"" + xml + "\" /f");
+            if (r != 0) throw new Exception("Windows refused to create the startup task.");
+        } finally {
+            try { if (File.Exists(xml)) File.Delete(xml); } catch { }
+        }
+    }
+
+    // ---- Install, Uninstall & Safe Shell Launches ----
+    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\DecoyGuard";
+    public static string Me { get { return Assembly.GetExecutingAssembly().Location; } }
+    public static string InstalledExe { get { return Path.Combine(Folders().ProgramFiles, @"DecoyGuard\DecoyGuard.exe"); } }
+    static string Shortcut { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "DecoyGuard.lnk"); } }
+    public static string VersionOf(string exe) { return FileVersionInfo.GetVersionInfo(exe).FileVersion; }
+
+    public static void OpenExplorerSelect(string path) {
+        string explorer = Path.Combine(Folders().Windows, "explorer.exe");
+        Process.Start(new ProcessStartInfo(explorer, "/select,\"" + path + "\"") { UseShellExecute = false });
+    }
+
+    public static void OpenUrlSafe(string url) {
+        string explorer = Path.Combine(Folders().Windows, "explorer.exe");
+        Process.Start(new ProcessStartInfo(explorer, "\"" + url + "\"") { UseShellExecute = false });
+    }
+
+    public static void CloseOthers() {
+        int me = Process.GetCurrentProcess().Id;
+        string[] names = { "DecoyGuard", "DecoyTest" };
+        foreach (string n in names) {
+            foreach (var p in Process.GetProcessesByName(n)) {
+                using (p) {
+                    if (p.Id == me) continue;
+                    try { p.Kill(); p.WaitForExit(5000); }
+                    catch (InvalidOperationException) { }
+                    catch (Win32Exception) { }
+                }
+            }
+        }
+    }
+
+    public static void Install() {
+        string exe = InstalledExe;
+        string dir = Path.GetDirectoryName(exe);
+        Directory.CreateDirectory(dir);
+        if (!Logic.Same(exe, Me)) File.Copy(Me, exe, true);
+        object link = Call(Com("WScript.Shell"), "CreateShortcut", Shortcut);
+        Set(link, "TargetPath", exe);
+        Set(link, "WorkingDirectory", dir);
+        Set(link, "Description", "DecoyGuard");
+        Call(link, "Save");
+        using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+        using (var k = b.CreateSubKey(UninstallKey)) {
+            k.SetValue("DisplayName", "DecoyGuard");
+            k.SetValue("DisplayVersion", VersionOf(exe));
+            k.SetValue("Publisher", "DecoyGuard");
+            k.SetValue("DisplayIcon", exe);
+            k.SetValue("InstallLocation", dir);
+            k.SetValue("UninstallString", "\"" + exe + "\" --uninstall");
+            k.SetValue("NoModify", 1);
+            k.SetValue("NoRepair", 1);
+            k.SetValue("EstimatedSize", (int)(new FileInfo(exe).Length / 1024));
+        }
+    }
+
+    // Call ONLY after the engine has undone its changes AND the final confirmation dialog has closed.
+    public static void DeleteInstall(string stateDir) {
+        if (File.Exists(Shortcut)) File.Delete(Shortcut);
+        using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) {
+            b.DeleteSubKeyTree(UninstallKey, false);
+        }
+        if (Directory.Exists(stateDir)) Directory.Delete(stateDir, true);
+        string dir = Path.GetDirectoryName(InstalledExe);
+        if (!Directory.Exists(dir)) return;
+        if (!Logic.Same(Me, InstalledExe)) { Directory.Delete(dir, true); return; }
+        Process.Start(new ProcessStartInfo(Sys("cmd.exe"), "/d /c ping 127.0.0.1 -n 4 >nul & rmdir /s /q \"" + dir + "\"") {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System)
+        });
+    }
+
+    // ---- Looks ----
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+    public static void DarkTitle(IntPtr h) { try { int on = 1; DwmSetWindowAttribute(h, 20, ref on, 4); } catch { } }
+    public static void DarkScroll(IntPtr h) { try { SetWindowTheme(h, "DarkMode_Explorer", null); } catch { } }
+}
+}

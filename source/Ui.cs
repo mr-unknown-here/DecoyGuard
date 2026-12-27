@@ -1,0 +1,1538 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("DecoyGuard")]
+[assembly: AssemblyDescription("Local honeypot, browser credential monitor, and endpoint security utility")]
+[assembly: AssemblyCompany("DecoyGuard")]
+[assembly: AssemblyProduct("DecoyGuard")]
+[assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+
+namespace DecoyGuard {
+static class T {
+    public static float S = 1f;
+    public static int P(int x) { return (int)Math.Round(x * S); }
+
+    public static readonly Color Bg = Color.FromArgb(0x14, 0x18, 0x1D);
+    public static readonly Color Side = Color.FromArgb(0x10, 0x13, 0x17);
+    public static readonly Color Card = Color.FromArgb(0x1D, 0x23, 0x2A);
+    public static readonly Color Raised = Color.FromArgb(0x2B, 0x34, 0x3E);
+    public static readonly Color Line = Color.FromArgb(0x2C, 0x34, 0x3D);
+    public static readonly Color Text = Color.FromArgb(0xE8, 0xEC, 0xEF);
+    public static readonly Color Muted = Color.FromArgb(0x9D, 0xA9, 0xB4);
+    public static readonly Color Good = Color.FromArgb(0x45, 0xBE, 0x92);
+    public static readonly Color Warn = Color.FromArgb(0xE5, 0xAC, 0x44);
+    public static readonly Color Bad = Color.FromArgb(0xEC, 0x6A, 0x5E);
+
+    static readonly Dictionary<string, Font> fontCache = new Dictionary<string, Font>();
+    public static Font F(int px, bool bold = false) {
+        string key = px + ":" + (bold ? "B" : "R") + ":" + S.ToString("0.00");
+        Font f;
+        if (!fontCache.TryGetValue(key, out f)) {
+            f = new Font("Segoe UI", px * S, bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+            fontCache[key] = f;
+        }
+        return f;
+    }
+
+    public static Font Mono(int px) {
+        string key = "M:" + px + ":" + S.ToString("0.00");
+        Font f;
+        if (!fontCache.TryGetValue(key, out f)) {
+            f = new Font("Consolas", px * S, FontStyle.Regular, GraphicsUnit.Pixel);
+            fontCache[key] = f;
+        }
+        return f;
+    }
+
+    public static Label Lbl(string t, int px, Color c, bool bold = false) {
+        return new Label {
+            Text = t,
+            Font = F(px, bold),
+            ForeColor = c,
+            AutoSize = false,
+            UseMnemonic = false,
+            BackColor = Color.Transparent,
+            AutoEllipsis = true
+        };
+    }
+
+    public static void Shield(Graphics g, RectangleF r, Color c, bool ok) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float x = r.X, y = r.Y, w = r.Width, h = r.Height;
+        using (var p = new GraphicsPath())
+        using (var b = new SolidBrush(c))
+        using (var pen = new Pen(Card, Math.Max(1.5f, w * .1f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round }) {
+            p.AddLine(x + w / 2, y, x + w, y + h * .16f);
+            p.AddBezier(x + w, y + h * .16f, x + w, y + h * .62f, x + w * .84f, y + h * .84f, x + w / 2, y + h);
+            p.AddBezier(x + w / 2, y + h, x + w * .16f, y + h * .84f, x, y + h * .62f, x, y + h * .16f);
+            p.CloseFigure();
+            g.FillPath(b, p);
+            if (ok) {
+                g.DrawLines(pen, new[] {
+                    new PointF(x + w * .28f, y + h * .5f),
+                    new PointF(x + w * .45f, y + h * .66f),
+                    new PointF(x + w * .74f, y + h * .34f)
+                });
+            } else {
+                g.DrawLine(pen, x + w / 2, y + h * .26f, x + w / 2, y + h * .54f);
+                g.DrawLine(pen, x + w / 2, y + h * .72f, x + w / 2, y + h * .73f);
+            }
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool DestroyIcon(IntPtr hIcon);
+
+    public static Icon CreateTrayIcon(Color c, bool ok, out IntPtr rawHandle) {
+        using (var bmp = new Bitmap(32, 32))
+        using (var g = Graphics.FromImage(bmp)) {
+            g.Clear(Color.Transparent);
+            Shield(g, new RectangleF(3, 1, 26, 30), c, ok);
+            rawHandle = bmp.GetHicon();
+            return Icon.FromHandle(rawHandle);
+        }
+    }
+
+    public static void FreeIconHandle(IntPtr rawHandle) {
+        if (rawHandle != IntPtr.Zero) DestroyIcon(rawHandle);
+    }
+}
+
+class DarkMenuColors : ProfessionalColorTable {
+    public override Color ToolStripDropDownBackground { get { return T.Card; } }
+    public override Color MenuBorder { get { return T.Line; } }
+    public override Color MenuItemBorder { get { return T.Raised; } }
+    public override Color MenuItemSelected { get { return T.Raised; } }
+    public override Color MenuItemSelectedGradientBegin { get { return T.Raised; } }
+    public override Color MenuItemSelectedGradientEnd { get { return T.Raised; } }
+    public override Color ImageMarginGradientBegin { get { return T.Card; } }
+    public override Color ImageMarginGradientMiddle { get { return T.Card; } }
+    public override Color ImageMarginGradientEnd { get { return T.Card; } }
+    public override Color SeparatorDark { get { return T.Line; } }
+    public override Color SeparatorLight { get { return T.Line; } }
+}
+
+class DarkMenuRenderer : ToolStripProfessionalRenderer {
+    public DarkMenuRenderer() : base(new DarkMenuColors()) { }
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
+        e.TextColor = e.Item.Enabled ? T.Text : T.Muted;
+        base.OnRenderItemText(e);
+    }
+}
+
+static class DarkDialog {
+    public static ContextMenuStrip NewMenu() {
+        var m = new ContextMenuStrip();
+        m.Renderer = new DarkMenuRenderer();
+        m.BackColor = T.Card;
+        m.ForeColor = T.Text;
+        m.ShowImageMargin = false;
+        m.Font = T.F(13);
+        return m;
+    }
+
+    static Form BaseForm(string title, int width, int height) {
+        var f = new Form();
+        f.Text = title;
+        f.BackColor = T.Bg;
+        f.ForeColor = T.Text;
+        f.Font = T.F(13);
+        f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        f.MaximizeBox = false;
+        f.MinimizeBox = false;
+        f.ShowInTaskbar = false;
+        f.StartPosition = FormStartPosition.CenterParent;
+        f.ClientSize = new Size(T.P(width), T.P(height));
+        f.HandleCreated += (s, e) => Win.DarkTitle(f.Handle);
+        return f;
+    }
+
+    public static bool Ask(IWin32Window owner, string title, string message, string yesLabel = "Yes", string noLabel = "Cancel", bool danger = false) {
+        using (var f = BaseForm(title, 500, 230)) {
+            var lbl = new TextBox {
+                Text = message.Replace("\r\n", "\n").Replace("\n", Environment.NewLine),
+                ReadOnly = true,
+                Multiline = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = T.Bg,
+                ForeColor = T.Text,
+                Font = T.F(13),
+                ScrollBars = ScrollBars.Vertical,
+                TabStop = false
+            };
+            lbl.SetBounds(T.P(22), T.P(18), T.P(456), T.P(144));
+
+            var bar = new Panel { Dock = DockStyle.Bottom, Height = T.P(58), BackColor = T.Side };
+            var btnNo = new Btn(noLabel, () => { f.DialogResult = DialogResult.No; f.Close(); });
+            var btnYes = new Btn(yesLabel, () => { f.DialogResult = DialogResult.Yes; f.Close(); }, danger ? T.Bad : T.Good);
+            btnYes.Location = new Point(T.P(478) - btnYes.Width, T.P(12));
+            btnNo.Location = new Point(btnYes.Left - btnNo.Width - T.P(8), T.P(12));
+            bar.Controls.Add(btnNo);
+            bar.Controls.Add(btnYes);
+
+            f.Controls.Add(lbl);
+            f.Controls.Add(bar);
+            f.CancelButton = btnNo;
+            f.StartPosition = owner == null ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
+            return (owner == null ? f.ShowDialog() : f.ShowDialog(owner)) == DialogResult.Yes;
+        }
+    }
+
+    public static void ShowInfo(IWin32Window owner, string title, string message) {
+        using (var f = BaseForm(title, 500, 210)) {
+            var lbl = new TextBox {
+                Text = message.Replace("\r\n", "\n").Replace("\n", Environment.NewLine),
+                ReadOnly = true,
+                Multiline = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = T.Bg,
+                ForeColor = T.Text,
+                Font = T.F(13),
+                ScrollBars = ScrollBars.Vertical,
+                TabStop = false
+            };
+            lbl.SetBounds(T.P(22), T.P(18), T.P(456), T.P(124));
+
+            var bar = new Panel { Dock = DockStyle.Bottom, Height = T.P(58), BackColor = T.Side };
+            var btnOk = new Btn("OK", () => f.Close(), T.Good);
+            btnOk.Location = new Point(T.P(478) - btnOk.Width, T.P(12));
+            bar.Controls.Add(btnOk);
+
+            f.Controls.Add(lbl);
+            f.Controls.Add(bar);
+            f.AcceptButton = btnOk;
+            f.CancelButton = btnOk;
+            f.StartPosition = owner == null ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
+            if (owner == null) f.ShowDialog(); else f.ShowDialog(owner);
+        }
+    }
+
+    public static void ShowDetails(IWin32Window owner, string title, string body, string sha256 = "") {
+        using (var f = BaseForm(title, 640, 420)) {
+            f.FormBorderStyle = FormBorderStyle.Sizable;
+            f.MinimumSize = new Size(T.P(500), T.P(300));
+            var txt = new TextBox {
+                Text = body,
+                ReadOnly = true,
+                Multiline = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = T.Card,
+                ForeColor = T.Text,
+                Font = T.Mono(12),
+                ScrollBars = ScrollBars.Both,
+                WordWrap = true,
+                Dock = DockStyle.Fill
+            };
+            var pad = new Panel { Dock = DockStyle.Fill, Padding = new Padding(T.P(16)), BackColor = T.Bg };
+            var card = new Panel { Dock = DockStyle.Fill, Padding = new Padding(T.P(12)), BackColor = T.Card };
+            card.Controls.Add(txt);
+            pad.Controls.Add(card);
+
+            var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = T.P(54), BackColor = T.Side, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(T.P(12), T.P(10), T.P(12), 0) };
+            bar.Controls.Add(new Btn("Close", () => f.Close(), T.Good));
+            bar.Controls.Add(new Btn("Copy all", () => { try { Clipboard.SetText(body); } catch { } }));
+            if (!string.IsNullOrEmpty(sha256)) {
+                bar.Controls.Add(new Btn("VirusTotal", () => Win.OpenUrlSafe("https://www.virustotal.com/gui/file/" + sha256)));
+                bar.Controls.Add(new Btn("Copy SHA-256", () => { try { Clipboard.SetText(sha256); } catch { } }));
+            }
+
+            f.Controls.Add(pad);
+            f.Controls.Add(bar);
+            f.ShowDialog(owner);
+        }
+    }
+
+    public static void ShowLogViewer(IWin32Window owner, string logPath) {
+        string text = "Log file does not exist yet.";
+        try {
+            if (File.Exists(logPath)) {
+                var lines = File.ReadAllLines(logPath);
+                if (lines.Length > 1000) lines = lines.Skip(lines.Length - 1000).ToArray();
+                text = string.Join(Environment.NewLine, lines);
+            }
+        } catch (Exception x) {
+            text = "Could not read log file: " + x.Message;
+        }
+        ShowDetails(owner, "DecoyGuard Activity Log (" + Path.GetFileName(logPath) + ")", text);
+    }
+}
+
+class Btn : Button {
+    public Btn(string text, Action click, Color? back = null) {
+        Text = text;
+        Font = T.F(13);
+        ForeColor = back.HasValue ? T.Side : T.Text;
+        BackColor = back ?? T.Raised;
+        FlatStyle = FlatStyle.Flat;
+        FlatAppearance.BorderSize = 0;
+        UseMnemonic = false;
+        Height = T.P(34);
+        Width = TextRenderer.MeasureText(text, Font).Width + T.P(26);
+        Margin = new Padding(0, 0, T.P(8), T.P(6));
+        Cursor = Cursors.Hand;
+        if (click != null) Click += (s, e) => click();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        if (Focused) using (var p = new Pen(T.Text)) e.Graphics.DrawRectangle(p, 1, 1, Width - 3, Height - 3);
+    }
+}
+
+class Toggle : CheckBox {
+    public Action<bool> Flipped;
+    public Toggle(string name) {
+        AccessibleName = name;
+        AutoCheck = false;
+        Size = new Size(T.P(46), T.P(24));
+        Cursor = Cursors.Hand;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    }
+    protected override void OnClick(EventArgs e) { base.OnClick(e); if (Flipped != null) Flipped(!Checked); }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(T.Card);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float h = Height - 3, w = Width - 3;
+        using (var p = new GraphicsPath())
+        using (var b = new SolidBrush(!Enabled ? T.Line : Checked ? T.Good : T.Raised))
+        using (var k = new SolidBrush(Checked ? T.Side : T.Muted)) {
+            p.AddArc(1, 1, h, h, 90, 180);
+            p.AddArc(1 + w - h, 1, h, h, 270, 180);
+            p.CloseFigure();
+            g.FillPath(b, p);
+            if (Focused) using (var pen = new Pen(T.Text, T.S * 1.4f)) g.DrawPath(pen, p);
+            float d = h - T.P(6);
+            g.FillEllipse(k, Checked ? 1 + w - d - T.P(3) : 1 + T.P(3), 1 + T.P(3), d, d);
+        }
+    }
+}
+
+class Grid : DataGridView {
+    public Grid(params object[] cols) {
+        Dock = DockStyle.Fill;
+        ReadOnly = true;
+        AllowUserToAddRows = AllowUserToDeleteRows = AllowUserToResizeRows = false;
+        RowHeadersVisible = false;
+        MultiSelect = false;
+        SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        BackgroundColor = T.Card;
+        BorderStyle = BorderStyle.None;
+        GridColor = T.Line;
+        CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        EnableHeadersVisualStyles = false;
+        ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+        ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        ColumnHeadersHeight = T.P(34);
+        ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle {
+            BackColor = T.Card, ForeColor = T.Muted, SelectionBackColor = T.Card, SelectionForeColor = T.Muted,
+            Font = T.F(12, true), Padding = new Padding(T.P(6), 0, 0, 0)
+        };
+        DefaultCellStyle = new DataGridViewCellStyle {
+            BackColor = T.Card, ForeColor = T.Text, SelectionBackColor = T.Raised, SelectionForeColor = T.Text,
+            Font = T.F(13), Padding = new Padding(T.P(6), 0, 0, 0)
+        };
+        RowTemplate.Height = T.P(32);
+        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        DoubleBuffered = true;
+        ScrollBars = ScrollBars.Vertical;
+        for (int i = 0; i < cols.Length; i += 2) {
+            Columns.Add(new DataGridViewTextBoxColumn {
+                HeaderText = (string)cols[i],
+                FillWeight = (int)cols[i + 1],
+                SortMode = DataGridViewColumnSortMode.Automatic
+            });
+        }
+        MouseDown += (s, e) => {
+            if (e.Button == MouseButtons.Right) {
+                var hit = HitTest(e.X, e.Y);
+                if (hit.RowIndex >= 0 && hit.RowIndex < Rows.Count) {
+                    ClearSelection();
+                    Rows[hit.RowIndex].Selected = true;
+                }
+            }
+        };
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        foreach (Control c in Controls) {
+            var x = c;
+            if (x.IsHandleCreated) Win.DarkScroll(x.Handle);
+            else x.HandleCreated += (s, a) => Win.DarkScroll(x.Handle);
+        }
+    }
+
+    public object Picked { get { return SelectedRows.Count > 0 ? SelectedRows[0].Tag : null; } }
+
+    public void Fill<R>(IEnumerable<R> items, Func<R, string[]> cells, Func<R, string> key, Func<R, Color> color) {
+        string sel = Picked is R ? key((R)Picked) : null;
+        int top = FirstDisplayedScrollingRowIndex;
+        int sortCol = SortedColumn != null ? SortedColumn.Index : -1;
+        SortOrder sortDir = SortOrder;
+
+        SuspendLayout();
+        Rows.Clear();
+        foreach (R i in items) {
+            int n = Rows.Add(cells(i).Cast<object>().ToArray());
+            Rows[n].Tag = i;
+            Color c = color(i);
+            Rows[n].DefaultCellStyle.ForeColor = c;
+            Rows[n].DefaultCellStyle.SelectionForeColor = c;
+            foreach (DataGridViewCell cell in Rows[n].Cells) cell.ToolTipText = Convert.ToString(cell.Value);
+        }
+
+        if (sortCol >= 0 && sortCol < Columns.Count && sortDir != SortOrder.None) {
+            Sort(Columns[sortCol], sortDir == SortOrder.Descending ? ListSortDirection.Descending : ListSortDirection.Ascending);
+        }
+
+        ClearSelection();
+        if (sel != null) {
+            foreach (DataGridViewRow r in Rows) {
+                if (r.Tag is R && key((R)r.Tag) == sel) { r.Selected = true; break; }
+            }
+        }
+        if (top > 0 && top < Rows.Count) FirstDisplayedScrollingRowIndex = top;
+        ResumeLayout();
+    }
+}
+
+class SwitchRow : Panel {
+    public readonly Toggle Sw;
+    readonly Label title, desc;
+    public SwitchRow(string t, string d, Action<bool> flip) {
+        Height = T.P(62);
+        Dock = DockStyle.Top;
+        BackColor = T.Card;
+        title = T.Lbl(t, 14, T.Text, true);
+        desc = T.Lbl(d, 13, T.Muted);
+        Sw = new Toggle(t) { Flipped = flip };
+        Controls.AddRange(new Control[] { title, desc, Sw });
+    }
+    public string Desc { set { if (desc.Text != value) desc.Text = value; } }
+    protected override void OnLayout(LayoutEventArgs e) {
+        base.OnLayout(e);
+        if (Sw == null) return;
+        int w = Width - T.P(100);
+        title.SetBounds(T.P(16), T.P(10), w, T.P(21));
+        desc.SetBounds(T.P(16), T.P(31), w, T.P(21));
+        Sw.Location = new Point(Width - Sw.Width - T.P(16), (Height - Sw.Height) / 2);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        using (var p = new Pen(T.Line)) e.Graphics.DrawLine(p, T.P(16), Height - 1, Width - T.P(16), Height - 1);
+    }
+}
+
+class Tile : Panel {
+    public string Title = "", Value = "";
+    public Color Dot = T.Muted;
+    public Tile() { BackColor = T.Card; DoubleBuffered = true; ResizeRedraw = true; Dock = DockStyle.Fill; }
+    public void Set(string v, Color c) {
+        if (v == Value && c == Dot) return;
+        Value = v; Dot = c; AccessibleName = Title + ": " + v; Invalidate();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var b = new SolidBrush(Dot)) g.FillEllipse(b, T.P(16), T.P(19), T.P(9), T.P(9));
+        TextRenderer.DrawText(g, Title, T.F(13), new Point(T.P(30), T.P(14)), T.Muted);
+        TextRenderer.DrawText(g, Value, T.F(15, true), new Rectangle(T.P(13), T.P(38), Width - T.P(20), T.P(24)), T.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.Left);
+    }
+}
+
+class SearchBox : TextBox {
+    public SearchBox(int width) {
+        Width = T.P(width);
+        Height = T.P(30);
+        BackColor = T.Card;
+        ForeColor = T.Text;
+        BorderStyle = BorderStyle.FixedSingle;
+        Font = T.F(13);
+        Margin = new Padding(0, T.P(3), T.P(8), T.P(6));
+    }
+}
+
+class Main : Form {
+    readonly Engine en;
+    readonly bool startHidden;
+    bool exiting, shownOnce, toldTray, logDirty;
+    readonly Panel body = new Panel { Dock = DockStyle.Fill };
+    readonly Label foot;
+    readonly Dictionary<string, Panel> pages = new Dictionary<string, Panel>();
+    readonly Dictionary<string, Button> nav = new Dictionary<string, Button>();
+    readonly NotifyIcon tray = new NotifyIcon();
+    IntPtr trayIconHandle = IntPtr.Zero;
+    readonly System.Windows.Forms.Timer netTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+    readonly System.Windows.Forms.Timer logFlushTimer = new System.Windows.Forms.Timer { Interval = 250 };
+    string page = "";
+
+    // Home
+    Panel banner;
+    Label bTitle, bSub;
+    Btn bFix, bCut;
+    Tile tAv, tFw, tPorts;
+    SwitchRow sGuard, sStop, sKeep, sIn, sAuto;
+    Color shield = T.Muted;
+    bool shieldOk;
+
+    // Decoys & Rules
+    string rulesTab = "decoys";
+    Btn segDecoy, segBrowser, segTrust, segBlocked;
+    Label rulesNote;
+    Grid gRules;
+    FlowLayoutPanel rulesActions;
+    Btn bRuleAdd, bRuleRemove, bRuleRepair, bRuleOpen;
+
+    // Network
+    class NetItem { public NetRow R; public SigInfo Sig; public string Check; public bool Odd; }
+    List<NetItem> netCache = new List<NetItem>();
+    Grid gNet;
+    Btn segNet, segPort;
+    SearchBox netSearch;
+    bool showPorts, netBusy;
+    Label netNote;
+
+    // Startup
+    class StartRow { public StartupItem I; public SigInfo Sig; public string Check; public bool Odd; }
+    List<StartRow> startCache = new List<StartRow>();
+    Grid gStart;
+    SearchBox startSearch;
+
+    // Scan
+    Grid gThreat;
+    Label scanNote;
+    TextBox scanOutput;
+    Btn btnCancelScan;
+    bool scanning;
+    CancellationTokenSource scanCts;
+
+    // Activity
+    Grid gLog;
+    SearchBox logSearch;
+    ComboBox logFilter;
+    readonly List<LogRow> log = new List<LogRow>();
+
+    public Main(Engine e, bool hidden) {
+        en = e;
+        startHidden = hidden;
+        Text = "DecoyGuard";
+        BackColor = T.Bg;
+        ForeColor = T.Text;
+        Font = T.F(13);
+        AutoScaleMode = AutoScaleMode.None;
+        ClientSize = new Size(T.P(1120), T.P(720));
+        MinimumSize = new Size(T.P(960), T.P(660));
+        StartPosition = FormStartPosition.CenterScreen;
+        try { Icon = Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location); } catch { }
+
+        foot = T.Lbl("", 13, T.Muted);
+        foot.Dock = DockStyle.Bottom;
+        foot.Height = T.P(34);
+        foot.TextAlign = ContentAlignment.MiddleLeft;
+        foot.Padding = new Padding(T.P(24), 0, 0, 0);
+
+        var side = new Panel { Dock = DockStyle.Left, Width = T.P(198), BackColor = T.Side };
+        Controls.Add(body);
+        Controls.Add(foot);
+        Controls.Add(side);
+
+        pages["Home"] = BuildHome();
+        pages["Decoys & Rules"] = BuildRules();
+        pages["Network"] = BuildNetwork();
+        pages["Startup apps"] = BuildStartup();
+        pages["Scan"] = BuildScan();
+        pages["Activity"] = BuildActivity();
+
+        foreach (string k in pages.Keys.Reverse()) {
+            string name = k;
+            var b = new Button {
+                Text = name,
+                Dock = DockStyle.Top,
+                Height = T.P(44),
+                FlatStyle = FlatStyle.Flat,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Font = T.F(14),
+                Padding = new Padding(T.P(18), 0, 0, 0),
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderSize = 0;
+            b.Click += (s, a) => Go(name);
+            nav[name] = b;
+            side.Controls.Add(b);
+        }
+
+        var brand = new Panel { Dock = DockStyle.Top, Height = T.P(74) };
+        brand.Paint += (s, a) => {
+            T.Shield(a.Graphics, new RectangleF(T.P(20), T.P(23), T.P(22), T.P(26)), T.Good, true);
+            TextRenderer.DrawText(a.Graphics, "DecoyGuard", T.F(16, true), new Point(T.P(48), T.P(25)), T.Text);
+        };
+        side.Controls.Add(brand);
+
+        var ver = T.Lbl("Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(2) + " (Local)", 12, T.Muted);
+        ver.Dock = DockStyle.Bottom;
+        ver.Height = T.P(34);
+        ver.Padding = new Padding(T.P(20), 0, 0, 0);
+        side.Controls.Add(ver);
+
+        foreach (Panel p in pages.Values) { p.Visible = false; body.Controls.Add(p); }
+
+        tray.Text = "DecoyGuard - starting...";
+        tray.Visible = true;
+        tray.DoubleClick += (s, a) => Reveal();
+        tray.ContextMenuStrip = DarkDialog.NewMenu();
+        tray.ContextMenuStrip.Items.Add("Open DecoyGuard", null, (s, a) => Reveal());
+        tray.ContextMenuStrip.Items.Add("Run safe test", null, (s, a) => Work("Starting self-test...", en.Test));
+        tray.ContextMenuStrip.Items.Add(new ToolStripSeparator());
+        tray.ContextMenuStrip.Items.Add("Exit", null, (s, a) => ExitApp());
+        UpdateTrayIcon(T.Muted, true, "DecoyGuard - checking...");
+
+        netTimer.Tick += (s, a) => { if (Visible && page == "Network") LoadNet(); };
+        netTimer.Start();
+
+        logFlushTimer.Tick += (s, a) => {
+            if (logDirty) {
+                logDirty = false;
+                if (page == "Activity") FillLog();
+            }
+        };
+        logFlushTimer.Start();
+
+        var h = Handle; // ensure handle exists while hidden in tray
+        en.Logged += r => Post(() => OnLog(r));
+        en.Changed += () => Post(ShowState);
+
+        ReadOldLog();
+        Go("Home");
+        ShowState();
+        en.Start();
+    }
+
+    void UpdateTrayIcon(Color c, bool ok, string tip) {
+        IntPtr old = trayIconHandle;
+        IntPtr next;
+        Icon ic = T.CreateTrayIcon(c, ok, out next);
+        tray.Icon = ic;
+        trayIconHandle = next;
+        if (old != IntPtr.Zero) T.FreeIconHandle(old);
+        string safe = (tip ?? "DecoyGuard");
+        if (safe.Length > 63) safe = safe.Substring(0, 63);
+        tray.Text = safe;
+    }
+
+    void Post(Action a) {
+        try {
+            if (!IsDisposed && IsHandleCreated) BeginInvoke(a);
+        } catch (InvalidOperationException) { }
+    }
+
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Win.DarkTitle(Handle); }
+    protected override void SetVisibleCore(bool v) { if (startHidden && !shownOnce) { shownOnce = true; v = false; } base.SetVisibleCore(v); }
+    public void Reveal() { shownOnce = true; Show(); if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Activate(); }
+
+    void ExitApp() {
+        if (Ask("Exit DecoyGuard?\n\nWhile closed, decoy and browser files are not actively monitored and nothing will automatically restore Defender or Firewall.")) {
+            exiting = true;
+            Close();
+        }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e) {
+        if (!exiting && e.CloseReason == CloseReason.UserClosing) {
+            e.Cancel = true;
+            Hide();
+            if (!toldTray) {
+                toldTray = true;
+                tray.ShowBalloonTip(4500, "DecoyGuard is still running", "Find it next to the clock. Right-click it to exit.", ToolTipIcon.Info);
+            }
+            return;
+        }
+        if (scanCts != null) scanCts.Cancel();
+        netTimer.Stop();
+        logFlushTimer.Stop();
+        en.Stop();
+        tray.Visible = false;
+        tray.Dispose();
+        if (trayIconHandle != IntPtr.Zero) { T.FreeIconHandle(trayIconHandle); trayIconHandle = IntPtr.Zero; }
+        base.OnFormClosing(e);
+    }
+
+    // ---- Helpers ----
+    bool Ask(string t, string yes = "Yes", string no = "Cancel", bool danger = false) {
+        return DarkDialog.Ask(this, "DecoyGuard", t, yes, no, danger);
+    }
+    void Say(string t, Color c) { foot.Text = t; foot.ForeColor = c; }
+    void Work(string doing, Action a, Action after = null) {
+        Say(doing, T.Muted);
+        Task.Run(() => {
+            Exception err = null;
+            try { a(); } catch (Exception x) { err = x.InnerException ?? x; }
+            Post(() => {
+                if (err != null) { Say(err.Message, T.Bad); en.Log("Error", "", err.Message); }
+                else if (foot.Text == doing) Say("", T.Muted);
+                if (after != null) after();
+                ShowState();
+            });
+        });
+    }
+
+    Panel Page(string title, string sub) {
+        var p = new Panel { Dock = DockStyle.Fill, Padding = new Padding(T.P(24), T.P(20), T.P(24), 0) };
+        var s = T.Lbl(sub, 13, T.Muted); s.Dock = DockStyle.Top; s.Height = T.P(28);
+        var t = T.Lbl(title, 21, T.Text, true); t.Dock = DockStyle.Top; t.Height = T.P(34);
+        p.Controls.Add(s); p.Controls.Add(t);
+        return p;
+    }
+
+    static void Stack(Panel p, params Control[] below) {
+        foreach (Control c in below) { p.Controls.Add(c); p.Controls.SetChildIndex(c, 0); }
+    }
+
+    static FlowLayoutPanel Bar(params Control[] c) {
+        var f = new FlowLayoutPanel { Dock = DockStyle.Top, Height = T.P(46), Padding = new Padding(0, T.P(4), 0, 0), WrapContents = true };
+        f.Controls.AddRange(c);
+        return f;
+    }
+
+    void Go(string name) {
+        page = name;
+        foreach (string k in pages.Keys) {
+            bool on = k == name;
+            pages[k].Visible = on;
+            nav[k].BackColor = on ? T.Card : T.Side;
+            nav[k].ForeColor = on ? T.Text : T.Muted;
+            nav[k].FlatAppearance.MouseOverBackColor = T.Card;
+        }
+        Say("", T.Muted);
+        if (name == "Decoys & Rules") LoadRules();
+        if (name == "Network") LoadNet();
+        if (name == "Startup apps") LoadStartup();
+        if (name == "Scan") LoadThreats();
+        if (name == "Activity") FillLog();
+    }
+
+    void ShowFile(string path) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) Say("File path is unavailable or no longer exists.", T.Warn);
+        else {
+            try { Win.OpenExplorerSelect(path); }
+            catch (Exception x) { Say(x.Message, T.Bad); }
+        }
+    }
+
+    void CopySha256(string path) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) { Say("File not found.", T.Warn); return; }
+        Work("Computing SHA-256...", () => {
+            string hash = Win.Sha256(path);
+            if (string.IsNullOrEmpty(hash)) throw new Exception("Could not read file to compute hash.");
+            Post(() => {
+                try { Clipboard.SetText(hash); Say("SHA-256 copied: " + hash.Substring(0, 16) + "...", T.Good); }
+                catch (Exception x) { Say("Clipboard error: " + x.Message, T.Bad); }
+            });
+        });
+    }
+
+    void OpenVirusTotal(string path) {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) { Say("File not found.", T.Warn); return; }
+        Work("Computing SHA-256...", () => {
+            string hash = Win.Sha256(path);
+            if (string.IsNullOrEmpty(hash)) throw new Exception("Could not read file to compute hash.");
+            Win.OpenUrlSafe("https://www.virustotal.com/gui/file/" + hash);
+        });
+    }
+
+    // ---- Home ----
+    Panel BuildHome() {
+        var p = new Panel { Dock = DockStyle.Fill, Padding = new Padding(T.P(24), T.P(24), T.P(24), 0), AutoScroll = true };
+        banner = new Panel { Dock = DockStyle.Top, Height = T.P(108), BackColor = T.Card };
+        bTitle = T.Lbl("Checking this PC...", 21, T.Text, true);
+        bSub = T.Lbl("", 13, T.Muted);
+        bFix = new Btn("Turn on protection", TurnOnRecommended, T.Good);
+        bCut = new Btn("Cut internet", CutOrReconnect);
+        banner.Controls.AddRange(new Control[] { bTitle, bSub, bFix, bCut });
+        banner.Paint += (s, e) => T.Shield(e.Graphics, new RectangleF(T.P(22), T.P(24), T.P(50), T.P(60)), shield, shieldOk);
+        banner.Layout += (s, e) => LayoutBanner();
+
+        tAv = new Tile { Title = "Antivirus" };
+        tFw = new Tile { Title = "Firewall" };
+        tPorts = new Tile { Title = "Open to the network" };
+        var tiles = new TableLayoutPanel { Dock = DockStyle.Top, Height = T.P(98), ColumnCount = 3, RowCount = 1 };
+        int i = 0;
+        foreach (Tile t in new[] { tAv, tFw, tPorts }) {
+            tiles.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+            t.Margin = new Padding(i == 0 ? 0 : T.P(6), T.P(12), i == 2 ? 0 : T.P(6), 0);
+            tiles.Controls.Add(t, i++, 0);
+        }
+
+        sGuard = new SwitchRow("Decoy guard", "", on => {
+            if (on || Ask("Turn off Decoy guard?\n\nAudit rules will be removed from decoy and browser files, and Windows file auditing will be restored."))
+                Work(on ? "Setting up decoys and auditing..." : "Removing audit rules...", () => en.SetGuard(on));
+        });
+        sStop = new SwitchRow("Stop intruders (rapid response)", "", on => {
+            if (!on) { if (Ask("Switch to alert only?")) en.SetStopMode(false); }
+            else if (Ask("Rapid response uses Windows Security Event 4663 to detect watched-file access, then immediately freezes, kills, and firewall-blocks untrusted programs.\n\nNote: Event 4663 is post-access detection (not a kernel pre-block), so a very fast infostealer may read bytes before termination. Use Alert Only first to trust any backup/sync apps.", "Enable", "Cancel", true))
+                en.SetStopMode(true);
+            ShowState();
+        });
+        sKeep = new SwitchRow("Keep protection on", "If something switches off Windows Firewall or Defender, switch it back on (respects Tamper Protection)", on => {
+            if (on || Ask("Stop keeping Firewall and Defender on?")) { en.SetKeepOn(on); ShowState(); }
+        });
+        sIn = new SwitchRow("Block all incoming connections", "Blocks unsolicited inbound traffic (stops file sharing, casting, RDP, and local servers on this PC)", on => {
+            if (on || Ask("Allow incoming connections again?")) Work("Changing firewall...", () => en.SetBlockInbound(on));
+        });
+        sAuto = new SwitchRow("Start with Windows", "Runs quietly in the notification area when you sign in", on => {
+            if (on || Ask("Stop starting with Windows?\n\nDecoyGuard will not run until you launch it manually.")) Work("Changing startup...", () => en.SetAutoStart(on));
+        });
+
+        Stack(p, banner, tiles, new Panel { Dock = DockStyle.Top, Height = T.P(12) }, sGuard, sStop, sKeep, sIn, sAuto);
+        return p;
+    }
+
+    void LayoutBanner() {
+        if (bCut == null) return;
+        int right = banner.Width - T.P(16);
+        bCut.Location = new Point(right - bCut.Width, T.P(37));
+        int edge = bCut.Left;
+        if (bFix.Visible) { bFix.Location = new Point(edge - bFix.Width - T.P(8), T.P(37)); edge = bFix.Left; }
+        int x = T.P(92), w = Math.Max(100, edge - x - T.P(10));
+        bTitle.SetBounds(x, T.P(24), w, T.P(32));
+        bSub.SetBounds(x, T.P(56), w, T.P(36));
+    }
+
+    void TurnOnRecommended() {
+        if (!Ask("This will:\n\n- Place 4 hidden decoy files in Documents, Desktop, Downloads, and Pictures\n- Watch Chromium (Chrome, Edge, Brave, Opera, Vivaldi) and Firefox credential files\n- Keep Windows Firewall and Defender enabled\n- Start DecoyGuard automatically at sign-in\n\nStarts in Alert Only mode until you enable Rapid Response.", "Turn on", "Cancel"))
+            return;
+        Work("Turning on protection...", () => {
+            if (!en.KeepOn) en.SetKeepOn(true);
+            if (!en.Watching) en.SetGuard(true);
+            if (!en.AutoStart) en.SetAutoStart(true);
+        });
+    }
+
+    void CutOrReconnect() {
+        if (en.GetCutAdapters().Count > 0) Work("Reconnecting...", en.Reconnect);
+        else if (Ask("Disconnect this PC from the network?\n\nDisables active network adapters (including Wi-Fi, Ethernet, and active VPNs). Click Reconnect to restore them.", "Cut internet", "Cancel", true))
+            Work("Disconnecting...", en.Cut);
+    }
+
+    void ShowState() {
+        DefenderInfo av = en.Av;
+        var bad = new List<string>();
+        bool cut = en.GetCutAdapters().Count > 0;
+
+        if (en.Ready) {
+            if (av.On) tAv.Set(av.SignatureAge > 3 ? "Defender on (" + av.SignatureAge + "d old)" : "Defender is on", av.SignatureAge > 3 ? T.Warn : T.Good);
+            else if (!string.IsNullOrEmpty(av.OtherAv)) tAv.Set(av.OtherAv + " is on", T.Good);
+            else if (av.Known) {
+                tAv.Set(av.Tamper ? "Defender OFF (Tamper locked)" : "Defender is OFF", T.Bad);
+                bad.Add(av.Tamper ? "Defender is off (Tamper Protection on)" : "Defender is off");
+            } else {
+                tAv.Set("Could not be checked", T.Warn);
+                bad.Add("antivirus could not be checked");
+            }
+
+            tFw.Set(en.FirewallOn ? "Windows Firewall is on" : "Windows Firewall is OFF", en.FirewallOn ? T.Good : T.Bad);
+            if (!en.FirewallOn) bad.Add("firewall is off");
+
+            tPorts.Set(en.BlockInbound ? "All incoming blocked" : en.OpenPorts + (en.OpenPorts == 1 ? " port" : " ports") + " listening", en.BlockInbound ? T.Good : T.Muted);
+
+            if (!en.Watching) bad.Add("Decoy guard is off");
+            else if (!en.AuditHealthy) bad.Add("audit rule repair needed");
+
+            shieldOk = bad.Count == 0 && !cut;
+            if (cut || bad.Any(b => b.Contains("Defender is off") || b.Contains("firewall is off"))) shield = T.Bad;
+            else if (bad.Count > 0) shield = T.Warn;
+            else shield = T.Good;
+
+            bTitle.Text = cut ? "Network is disconnected" : shieldOk ? "Protection is on" : bad.Count == 1 ? "1 thing needs attention" : bad.Count + " things need attention";
+            bSub.Text = cut ? "Click Reconnect to restore your network adapters." : shieldOk
+                ? (en.StopMode ? "Rapid response: freezes, kills, and blocks untrusted access after detection" : "Alert only: notifies you on access, nothing is killed")
+                : char.ToUpper(bad[0][0]) + string.Join(", ", bad.ToArray()).Substring(1);
+
+            UpdateTrayIcon(shield, shieldOk, cut ? "DecoyGuard - Network CUT" : shieldOk ? (en.StopMode ? "DecoyGuard - Active (Stop mode)" : "DecoyGuard - Active (Alert only)") : "DecoyGuard - " + bad.Count + " issue(s)");
+        }
+
+        sGuard.Sw.Checked = en.Watching;
+        sGuard.Desc = en.Watching
+            ? "Watching " + en.DecoyCount + " decoy file(s) and " + en.BrowserFileCount + " browser credential file(s)" + (en.AuditHealthy ? "" : " (repair needed)")
+            : "Watches hidden decoy files and Chromium/Firefox credential stores";
+        sStop.Sw.Checked = en.StopMode;
+        sStop.Desc = en.StopMode
+            ? "On: freezes, kills, and blocks untrusted processes after watched-file access"
+            : "Off: alerts only (recommended while verifying your trusted apps)";
+        sKeep.Sw.Checked = en.KeepOn;
+        sIn.Sw.Checked = en.BlockInbound;
+        sAuto.Sw.Checked = en.AutoStart;
+
+        bFix.Visible = en.Ready && !(en.Watching && en.KeepOn && en.AutoStart);
+        string ft = shieldOk ? "Finish setup" : "Turn on protection";
+        if (bFix.Text != ft) { bFix.Text = ft; bFix.Width = TextRenderer.MeasureText(ft, bFix.Font).Width + T.P(26); }
+
+        string ct = cut ? "Reconnect" : "Cut internet";
+        if (bCut.Text != ct) { bCut.Text = ct; bCut.Width = TextRenderer.MeasureText(ct, bCut.Font).Width + T.P(26); }
+
+        LayoutBanner();
+        banner.Invalidate();
+    }
+
+    // ---- Decoys & Rules ----
+    Panel BuildRules() {
+        var p = Page("Decoys & Rules", "Manage decoy files, watched browser stores, trusted apps, and firewall blocks.");
+        segDecoy = new Btn("Decoy files", () => { rulesTab = "decoys"; LoadRules(); });
+        segBrowser = new Btn("Browser files", () => { rulesTab = "browsers"; LoadRules(); });
+        segTrust = new Btn("Trusted apps", () => { rulesTab = "trusted"; LoadRules(); });
+        segBlocked = new Btn("Blocked apps", () => { rulesTab = "blocked"; LoadRules(); });
+        rulesNote = T.Lbl("", 13, T.Muted);
+        rulesNote.Dock = DockStyle.Top;
+        rulesNote.Height = T.P(26);
+
+        gRules = new Grid("Status / Family", 22, "Item / Path", 78);
+        bRuleAdd = new Btn("Add...", RuleAdd);
+        bRuleRemove = new Btn("Remove", RuleRemove);
+        bRuleRepair = new Btn("Repair / Rescan", () => Work("Checking and repairing audit rules...", en.RepairGuard, LoadRules));
+        bRuleOpen = new Btn("Show file", () => {
+            string path = SelectedRulePath();
+            if (string.IsNullOrEmpty(path)) Say("Select a row first.", T.Warn);
+            else ShowFile(path);
+        });
+
+        rulesActions = Bar(bRuleAdd, bRuleRemove, bRuleRepair, bRuleOpen);
+        rulesActions.Dock = DockStyle.Bottom;
+        rulesActions.Padding = new Padding(0, T.P(10), 0, 0);
+        rulesActions.Height = T.P(54);
+
+        Stack(p, Bar(segDecoy, segBrowser, segTrust, segBlocked), rulesNote, rulesActions, gRules);
+        return p;
+    }
+
+    string SelectedRulePath() {
+        object pick = gRules.Picked;
+        if (pick is DecoyStatus) return ((DecoyStatus)pick).Path;
+        if (pick is BrowserWatch) return ((BrowserWatch)pick).Path;
+        return pick as string;
+    }
+
+    void StyleSeg(Btn b, bool on) {
+        b.BackColor = on ? T.Text : T.Raised;
+        b.ForeColor = on ? T.Side : T.Text;
+    }
+
+    void LoadRules() {
+        StyleSeg(segDecoy, rulesTab == "decoys");
+        StyleSeg(segBrowser, rulesTab == "browsers");
+        StyleSeg(segTrust, rulesTab == "trusted");
+        StyleSeg(segBlocked, rulesTab == "blocked");
+
+        bRuleAdd.Visible = (rulesTab == "decoys" || rulesTab == "trusted");
+        bRuleAdd.Text = rulesTab == "decoys" ? "Add decoy file" : "Trust an app";
+        bRuleAdd.Width = TextRenderer.MeasureText(bRuleAdd.Text, bRuleAdd.Font).Width + T.P(26);
+        bRuleRemove.Visible = (rulesTab != "browsers");
+        bRuleRemove.Text = rulesTab == "blocked" ? "Unblock selected" : rulesTab == "trusted" ? "Remove trust" : "Remove decoy";
+        bRuleRemove.Width = TextRenderer.MeasureText(bRuleRemove.Text, bRuleRemove.Font).Width + T.P(26);
+        bRuleRepair.Text = rulesTab == "blocked" ? "Unblock all" : "Repair / Rescan";
+        bRuleRepair.Width = TextRenderer.MeasureText(bRuleRepair.Text, bRuleRepair.Font).Width + T.P(26);
+
+        if (rulesTab == "decoys") {
+            var list = new List<DecoyStatus>();
+            Work("Checking decoy files...", () => { list = en.GetDecoyStatuses(); }, () => {
+                rulesNote.Text = list.Count + " decoy file(s) configured. Custom files are never deleted automatically on uninstall.";
+                gRules.Fill(list, d => new[] { d.State + (d.IsCustom ? " (custom)" : ""), d.Path }, d => d.Path,
+                    d => !d.Exists ? T.Bad : !d.Audited ? T.Warn : T.Good);
+            });
+        } else if (rulesTab == "browsers") {
+            List<BrowserWatch> list = en.GetBrowserFiles();
+            if (list.Count == 0) list = en.FindBrowserFiles();
+            rulesNote.Text = list.Count + " credential store(s) discovered across Chromium (Chrome/Edge/Brave/Opera/Vivaldi) and Firefox.";
+            gRules.Fill(list, b => new[] { b.Family.ToUpperInvariant(), b.Path }, b => b.Path, b => T.Text);
+        } else if (rulesTab == "trusted") {
+            List<string> list = en.GetTrusted();
+            rulesNote.Text = list.Count + " trusted executable(s) allowed to access watched files.";
+            gRules.Fill(list, x => new[] { "Trusted", x }, x => x, x => T.Good);
+        } else {
+            var list = new List<string>();
+            Work("Reading firewall blocks...", () => { list = Win.Blocked(); }, () => {
+                rulesNote.Text = list.Count + " executable(s) currently blocked by DecoyGuard firewall rules.";
+                gRules.Fill(list, x => new[] { "Blocked", x }, x => x, x => T.Bad);
+            });
+        }
+    }
+
+    void RuleAdd() {
+        using (var d = new OpenFileDialog()) {
+            d.Title = rulesTab == "decoys" ? "Select a file to watch as a decoy" : "Select an executable to trust";
+            if (rulesTab == "trusted") d.Filter = "Programs (*.exe)|*.exe|All files (*.*)|*.*";
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            string path = d.FileName;
+            if (rulesTab == "decoys") Work("Adding decoy...", () => en.AddCustomDecoy(path), LoadRules);
+            else Work("Saving trusted app...", () => en.Trust(path), LoadRules);
+        }
+    }
+
+    void RuleRemove() {
+        if (rulesTab == "decoys") {
+            var d = gRules.Picked as DecoyStatus;
+            if (d == null) { Say("Select a decoy first.", T.Warn); return; }
+            bool del = !d.IsCustom && Ask("Also delete this generated decoy file from disk?\n\n" + d.Path, "Delete file", "Keep file", true);
+            Work("Removing decoy...", () => en.RemoveDecoy(d.Path, del), LoadRules);
+        } else if (rulesTab == "trusted") {
+            string p = gRules.Picked as string;
+            if (p == null) { Say("Select a trusted app first.", T.Warn); return; }
+            Work("Removing trust...", () => en.Untrust(p), LoadRules);
+        } else if (rulesTab == "blocked") {
+            string p = gRules.Picked as string;
+            if (p == null) { Say("Select a blocked app first.", T.Warn); return; }
+            Work("Unblocking...", () => en.Unblock(p), LoadRules);
+        }
+    }
+
+    // ---- Network ----
+    Panel BuildNetwork() {
+        var p = Page("Network", "Active outbound connections (TCP) and listening ports (TCP & UDP).");
+        segNet = new Btn("Internet connections", () => { showPorts = false; LoadNet(); });
+        segPort = new Btn("Open ports (TCP/UDP)", () => { showPorts = true; LoadNet(); });
+        netSearch = new SearchBox(220);
+        netSearch.TextChanged += (s, e) => RenderNet();
+        var searchLbl = T.Lbl("Filter:", 13, T.Muted);
+        searchLbl.Width = T.P(44);
+        searchLbl.Height = T.P(30);
+        searchLbl.TextAlign = ContentAlignment.MiddleRight;
+
+        netNote = T.Lbl("", 13, T.Muted);
+        netNote.Dock = DockStyle.Top;
+        netNote.Height = T.P(26);
+
+        gNet = new Grid("Proto", 8, "Program", 17, "Signature", 24, "State", 12, "Address", 20, "File", 34);
+        var menu = DarkDialog.NewMenu();
+        menu.Items.Add("Inspect details", null, (s, e) => InspectNet());
+        menu.Items.Add("Show file", null, (s, e) => { var n = gNet.Picked as NetItem; if (n != null) ShowFile(n.R.Path); });
+        menu.Items.Add("Copy SHA-256", null, (s, e) => { var n = gNet.Picked as NetItem; if (n != null) CopySha256(n.R.Path); });
+        menu.Items.Add("Check on VirusTotal", null, (s, e) => { var n = gNet.Picked as NetItem; if (n != null) OpenVirusTotal(n.R.Path); });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Block internet", null, (s, e) => NetAct("Block this program from the internet?", n => en.Block(n.R.Path)));
+        menu.Items.Add("Unblock", null, (s, e) => NetAct(null, n => en.Unblock(n.R.Path)));
+        menu.Items.Add("Close program", null, (s, e) => NetAct("Close this program? Unsaved work in it is lost.", n => en.KillProgram(n.R.Pid, n.R.Path)));
+        gNet.ContextMenuStrip = menu;
+
+        var act = Bar(
+            new Btn("Details", InspectNet),
+            new Btn("Close program", () => NetAct("Close this program? Unsaved work in it is lost.", n => en.KillProgram(n.R.Pid, n.R.Path))),
+            new Btn("Block internet", () => NetAct("Block this program from the internet?", n => en.Block(n.R.Path))),
+            new Btn("Unblock", () => NetAct(null, n => en.Unblock(n.R.Path))),
+            new Btn("Show file", () => { var n = gNet.Picked as NetItem; if (n == null) Say("Select a row first.", T.Warn); else ShowFile(n.R.Path); })
+        );
+        act.Dock = DockStyle.Bottom;
+        act.Padding = new Padding(0, T.P(10), 0, 0);
+        act.Height = T.P(54);
+
+        Stack(p, Bar(segNet, segPort, searchLbl, netSearch), netNote, act, gNet);
+        return p;
+    }
+
+    void InspectNet() {
+        var n = gNet.Picked as NetItem;
+        if (n == null) { Say("Select a row first.", T.Warn); return; }
+        Work("Gathering details...", () => {
+            ProcInfo pi = Win.GetProcInfo(n.R.Pid);
+            string sha = Win.Sha256(n.R.Path);
+            string body = "Program:   " + n.R.Name + " (PID " + n.R.Pid + ")"
+                + "\r\nPath:      " + n.R.Path
+                + "\r\nSignature: " + n.Check
+                + "\r\nSHA-256:   " + (sha == "" ? "Unavailable" : sha)
+                + "\r\nProtocol:  " + n.R.Proto + " (" + n.R.State + ")"
+                + "\r\nLocal:     " + n.R.Local + ":" + n.R.LocalPort
+                + "\r\nRemote:    " + (n.R.Remote == "" ? "-" : n.R.Remote + ":" + n.R.RemotePort)
+                + "\r\nParent:    " + (pi.ParentPath == "" ? ("PID " + pi.ParentPid) : pi.ParentPath)
+                + "\r\nCommand:   " + (pi.CommandLine == "" ? "Unavailable" : pi.CommandLine);
+            Post(() => DarkDialog.ShowDetails(this, "Connection Details", body, sha));
+        });
+    }
+
+    void NetAct(string ask, Action<NetItem> a) {
+        var n = gNet.Picked as NetItem;
+        if (n == null) { Say("Select a program first.", T.Warn); return; }
+        if (string.IsNullOrEmpty(n.R.Path) || Logic.IsCritical(n.R.Path, en.F) || n.R.Pid == Process.GetCurrentProcess().Id) {
+            Say("Windows needs this process, so it cannot be changed here.", T.Warn);
+            return;
+        }
+        if (ask == null || Ask(ask + "\n\n" + n.R.Path, "Confirm", "Cancel", true)) Work("Working...", () => a(n), LoadNet);
+    }
+
+    void LoadNet() {
+        StyleSeg(segNet, !showPorts);
+        StyleSeg(segPort, showPorts);
+        if (netBusy) return;
+        netBusy = true;
+        bool ports = showPorts;
+        Task.Run(() => {
+            var items = new List<NetItem>();
+            string err = null;
+            try {
+                foreach (var g in Win.Network()
+                    .Where(r => ports ? Logic.IsOpenPort(r) : Logic.IsOutside(r))
+                    .GroupBy(r => r.Pid + "|" + r.Proto + "|" + (ports ? "" + r.LocalPort : r.Remote + "|" + r.RemotePort))) {
+                    NetRow r = g.First();
+                    SigInfo sig = Win.CheckSignature(r.Path);
+                    bool odd;
+                    string c = Logic.Describe(r.Path, sig, en.F, out odd);
+                    items.Add(new NetItem { R = r, Sig = sig, Check = c, Odd = odd });
+                }
+            } catch (Exception x) { err = x.Message; }
+            Post(() => {
+                netBusy = false;
+                if (ports != showPorts) { LoadNet(); return; }
+                if (err != null) { Say(err, T.Bad); return; }
+                netCache = items;
+                RenderNet();
+            });
+        });
+    }
+
+    void RenderNet() {
+        string q = (netSearch.Text ?? "").Trim().ToLowerInvariant();
+        var filtered = netCache.Where(x => q == ""
+            || (x.R.Name ?? "").ToLowerInvariant().Contains(q)
+            || (x.Check ?? "").ToLowerInvariant().Contains(q)
+            || (x.R.Path ?? "").ToLowerInvariant().Contains(q)
+            || (x.R.Remote ?? "").ToLowerInvariant().Contains(q)
+            || x.R.LocalPort.ToString().Contains(q)
+            || (x.R.Proto ?? "").ToLowerInvariant().Contains(q))
+            .OrderByDescending(x => x.Odd)
+            .ThenBy(x => x.R.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        int odd = filtered.Count(x => x.Odd);
+        netNote.Text = showPorts
+            ? filtered.Count + " listening socket(s) (TCP & UDP). Listening does not mean reachable: Windows Firewall still filters inbound traffic."
+            : (odd == 0 ? "No unsigned, revoked, or suspicious programs connected right now (" + filtered.Count + " total)." : odd + " suspicious/unsigned connection(s) shown out of " + filtered.Count + ".");
+        netNote.ForeColor = !showPorts && odd > 0 ? T.Warn : T.Muted;
+
+        gNet.Fill(filtered,
+            x => new[] { x.R.Proto, x.R.Name, x.Check, x.R.State, showPorts ? "Port " + x.R.LocalPort : x.R.Remote + ":" + x.R.RemotePort, x.R.Path },
+            x => x.R.Pid + "|" + x.R.Proto + "|" + x.R.LocalPort + "|" + x.R.Remote + "|" + x.R.RemotePort,
+            x => (x.Sig != null && (x.Sig.Status == SigStatus.Revoked || x.Sig.Status == SigStatus.Invalid)) ? T.Bad : (x.Odd ? T.Warn : T.Text));
+    }
+
+    // ---- Startup ----
+    Panel BuildStartup() {
+        var p = Page("Startup apps", "Registry Run keys, Startup folders (with .lnk targets), Winlogon, and non-system Scheduled Tasks.");
+        startSearch = new SearchBox(220);
+        startSearch.TextChanged += (s, e) => RenderStartup();
+        var lbl = T.Lbl("Filter:", 13, T.Muted);
+        lbl.Width = T.P(44); lbl.Height = T.P(30); lbl.TextAlign = ContentAlignment.MiddleRight;
+
+        gStart = new Grid("Name", 22, "Check", 26, "Source", 18, "Command", 46);
+        var menu = DarkDialog.NewMenu();
+        menu.Items.Add("Inspect details", null, (s, e) => InspectStart());
+        menu.Items.Add("Show file", null, (s, e) => { var r = gStart.Picked as StartRow; if (r != null) ShowFile(r.I.TargetPath != "" ? r.I.TargetPath : r.I.Path); });
+        menu.Items.Add("Copy SHA-256", null, (s, e) => { var r = gStart.Picked as StartRow; if (r != null) CopySha256(r.I.TargetPath != "" ? r.I.TargetPath : r.I.Path); });
+        gStart.ContextMenuStrip = menu;
+
+        Stack(p, Bar(
+            new Btn("Details", InspectStart),
+            new Btn("Show file", () => { var s = gStart.Picked as StartRow; if (s == null) Say("Select an item first.", T.Warn); else ShowFile(s.I.TargetPath != "" ? s.I.TargetPath : s.I.Path); }),
+            new Btn("Startup Settings", () => Process.Start("ms-settings:startupapps")),
+            new Btn("Refresh", LoadStartup),
+            lbl, startSearch
+        ), gStart);
+        return p;
+    }
+
+    void InspectStart() {
+        var s = gStart.Picked as StartRow;
+        if (s == null) { Say("Select an item first.", T.Warn); return; }
+        string target = string.IsNullOrEmpty(s.I.TargetPath) ? s.I.Path : s.I.TargetPath;
+        Work("Gathering details...", () => {
+            string sha = Win.Sha256(target);
+            string body = "Name:      " + s.I.Name
+                + "\r\nSource:    " + s.I.Where
+                + "\r\nCheck:     " + s.Check
+                + "\r\nPath:      " + target
+                + "\r\nCommand:   " + s.I.Command
+                + "\r\nSHA-256:   " + (sha == "" ? "Unavailable" : sha);
+            Post(() => DarkDialog.ShowDetails(this, "Startup Item Details", body, sha));
+        });
+    }
+
+    void LoadStartup() {
+        var rows = new List<StartRow>();
+        Work("Reading persistence entries...", () => {
+            foreach (StartupItem i in Win.Startup()) {
+                string target = Environment.ExpandEnvironmentVariables(string.IsNullOrEmpty(i.TargetPath) ? i.Path : i.TargetPath);
+                SigInfo sig = Win.CheckSignature(target);
+                bool odd;
+                string c = Logic.Describe(target, sig, en.F, out odd);
+                if (Logic.IsSuspiciousCommand(i.Command) || i.Name.Contains("(modified)")) {
+                    odd = true;
+                    c = "SUSPICIOUS: " + c;
+                }
+                rows.Add(new StartRow { I = i, Sig = sig, Check = c, Odd = odd });
+            }
+        }, () => { startCache = rows; RenderStartup(); });
+    }
+
+    void RenderStartup() {
+        string q = (startSearch.Text ?? "").Trim().ToLowerInvariant();
+        var filtered = startCache.Where(r => q == ""
+            || (r.I.Name ?? "").ToLowerInvariant().Contains(q)
+            || (r.Check ?? "").ToLowerInvariant().Contains(q)
+            || (r.I.Where ?? "").ToLowerInvariant().Contains(q)
+            || (r.I.Command ?? "").ToLowerInvariant().Contains(q))
+            .OrderByDescending(r => r.Odd)
+            .ThenBy(r => r.I.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        gStart.Fill(filtered,
+            r => new[] { r.I.Name, r.Check, r.I.Where, r.I.Command },
+            r => r.I.Key,
+            r => (r.Check.StartsWith("SUSPICIOUS") || (r.Sig != null && r.Sig.Status == SigStatus.Revoked)) ? T.Bad : (r.Odd ? T.Warn : T.Text));
+    }
+
+    // ---- Scan ----
+    Panel BuildScan() {
+        var p = Page("Scan", "Uses Microsoft Defender (MpCmdRun.exe) with live output and cancellation.");
+        scanNote = T.Lbl("Ready to scan.", 14, T.Text);
+        scanNote.Dock = DockStyle.Top;
+        scanNote.Height = T.P(30);
+
+        scanOutput = new TextBox {
+            Dock = DockStyle.Bottom,
+            Height = T.P(140),
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            BackColor = T.Side,
+            ForeColor = T.Muted,
+            Font = T.Mono(12),
+            BorderStyle = BorderStyle.FixedSingle
+        };
+
+        gThreat = new Grid("Threat found by Defender", 35, "Status", 12, "Where", 58);
+
+        btnCancelScan = new Btn("Cancel scan", () => { if (scanCts != null) scanCts.Cancel(); }, T.Bad);
+        btnCancelScan.Enabled = false;
+
+        var bar = Bar(
+            new Btn("Quick scan", () => Scan("Quick scan", "-Scan -ScanType 1"), T.Good),
+            new Btn("Full scan", () => Scan("Full scan", "-Scan -ScanType 2")),
+            new Btn("Scan folder", () => {
+                using (var d = new FolderBrowserDialog { Description = "Choose a folder to scan" }) {
+                    if (d.ShowDialog(this) == DialogResult.OK) {
+                        string dir = d.SelectedPath.TrimEnd('\\');
+                        Scan("Folder scan", "-Scan -ScanType 3 -File \"" + dir + (dir.EndsWith(":") ? "\\\\" : "") + "\"");
+                    }
+                }
+            }),
+            new Btn("Update Defender", () => Scan("Update", "-SignatureUpdate")),
+            new Btn("Offline scan", () => {
+                if (Ask("An offline scan restarts this PC immediately and takes ~15 minutes.\n\nSave your work first.", "Restart & scan", "Cancel", true)) {
+                    Work("Starting offline scan...", () => { if (Win.OfflineScan() != 0) throw new Exception("Windows refused to start the offline scan."); });
+                }
+            }),
+            new Btn("Windows Security", () => Process.Start("windowsdefender:")),
+            btnCancelScan
+        );
+        bar.Height = T.P(52);
+
+        Stack(p, bar, scanNote, scanOutput, new Panel { Dock = DockStyle.Bottom, Height = T.P(10) }, gThreat);
+        return p;
+    }
+
+    void AppendScanLine(string line) {
+        if (scanOutput.TextLength > 20000) scanOutput.Clear();
+        scanOutput.AppendText(line + Environment.NewLine);
+    }
+
+    void Scan(string name, string args) {
+        if (scanning) { Say("A scan is already running.", T.Warn); return; }
+        scanning = true;
+        scanCts = new CancellationTokenSource();
+        CancellationToken ct = scanCts.Token;
+        btnCancelScan.Enabled = true;
+        scanOutput.Clear();
+        scanNote.ForeColor = T.Text;
+        scanNote.Text = name + " started at " + DateTime.Now.ToString("HH:mm:ss") + "...";
+
+        int code = -1;
+        string err = null;
+        Task.Run(() => {
+            try {
+                code = Win.ScanWithOutput(args, line => Post(() => AppendScanLine(line)), ct);
+            } catch (Exception x) { err = x.Message; }
+            Post(() => {
+                scanning = false;
+                btnCancelScan.Enabled = false;
+                bool cancelled = (code == -2);
+                bool foundThreat = (code == 2);
+                bool ok = (err == null && code == 0);
+                bool upd = (name == "Update");
+
+                if (cancelled) {
+                    scanNote.Text = name + " was cancelled.";
+                    scanNote.ForeColor = T.Warn;
+                } else if (err != null) {
+                    scanNote.Text = err;
+                    scanNote.ForeColor = T.Bad;
+                } else if (upd) {
+                    scanNote.Text = ok ? "Defender signatures are up to date." : "Signature update failed (exit " + code + "). Check Windows Security.";
+                    scanNote.ForeColor = ok ? T.Good : T.Warn;
+                } else if (foundThreat) {
+                    scanNote.Text = name + " detected a threat! Open Windows Security immediately.";
+                    scanNote.ForeColor = T.Bad;
+                } else if (ok) {
+                    scanNote.Text = name + " finished cleanly. No active threats found.";
+                    scanNote.ForeColor = T.Good;
+                } else {
+                    scanNote.Text = name + " exited with code " + code + ". Check output below or Windows Security.";
+                    scanNote.ForeColor = T.Warn;
+                }
+                en.Log(foundThreat ? "Alert" : (ok ? "Info" : "Alert"), "", scanNote.Text);
+                LoadThreats();
+            });
+        });
+    }
+
+    void LoadThreats() {
+        var l = new List<string[]>();
+        Work("Reading Defender history...", () => { l = Win.Threats(); },
+            () => gThreat.Fill(l.OrderBy(x => x[1] == "ACTIVE" ? 0 : 1), x => x, x => x[0] + x[2], x => x[1] == "ACTIVE" ? T.Bad : T.Text));
+    }
+
+    // ---- Activity ----
+    Panel BuildActivity() {
+        var p = Page("Activity", "Events, alerts, forensic details, and actions taken by DecoyGuard.");
+        logSearch = new SearchBox(180);
+        logSearch.TextChanged += (s, e) => FillLog();
+
+        logFilter = new ComboBox {
+            Width = T.P(110),
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = T.Card,
+            ForeColor = T.Text,
+            FlatStyle = FlatStyle.Flat,
+            Font = T.F(13),
+            Margin = new Padding(0, T.P(3), T.P(8), T.P(6))
+        };
+        logFilter.Items.AddRange(new object[] { "All", "Stopped", "Alert", "Fixed", "Error", "Info" });
+        logFilter.SelectedIndex = 0;
+        logFilter.SelectedIndexChanged += (s, e) => FillLog();
+
+        gLog = new Grid("Time", 15, "Result", 9, "What happened", 44, "Program", 38);
+        gLog.DoubleClick += (s, e) => InspectLog();
+
+        Func<string> prog = () => {
+            var r = gLog.Picked as LogRow;
+            if (r != null && !string.IsNullOrEmpty(r.Program)) return r.Program;
+            Say("Select a row that shows a program first.", T.Warn);
+            return null;
+        };
+
+        var menu = DarkDialog.NewMenu();
+        menu.Items.Add("Inspect details", null, (s, e) => InspectLog());
+        menu.Items.Add("Show file", null, (s, e) => { string x = prog(); if (x != null) ShowFile(x); });
+        menu.Items.Add("Copy SHA-256", null, (s, e) => {
+            var r = gLog.Picked as LogRow;
+            if (r != null && !string.IsNullOrEmpty(r.Sha256)) { try { Clipboard.SetText(r.Sha256); Say("SHA-256 copied.", T.Good); } catch { } }
+            else if (r != null && !string.IsNullOrEmpty(r.Program)) CopySha256(r.Program);
+        });
+        menu.Items.Add("Check on VirusTotal", null, (s, e) => {
+            var r = gLog.Picked as LogRow;
+            if (r != null && !string.IsNullOrEmpty(r.Sha256)) Win.OpenUrlSafe("https://www.virustotal.com/gui/file/" + r.Sha256);
+            else if (r != null && !string.IsNullOrEmpty(r.Program)) OpenVirusTotal(r.Program);
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Trust program", null, (s, e) => { string x = prog(); if (x != null && Ask("Always allow this program to access watched files?\n\n" + x)) Work("Saving...", () => en.Trust(x)); });
+        menu.Items.Add("Unblock program", null, (s, e) => { string x = prog(); if (x != null) Work("Unblocking...", () => en.Unblock(x)); });
+        gLog.ContextMenuStrip = menu;
+
+        Stack(p, Bar(
+            new Btn("Run safe test", () => Work("Starting self-test...", en.Test)),
+            new Btn("Details", InspectLog),
+            new Btn("Trust", () => { string x = prog(); if (x != null && Ask("Always allow this program to access watched files?\n\n" + x)) Work("Saving...", () => en.Trust(x)); }),
+            new Btn("Unblock", () => { string x = prog(); if (x != null) Work("Unblocking...", () => en.Unblock(x)); }),
+            new Btn("View log", () => DarkDialog.ShowLogViewer(this, en.LogFile)),
+            new Btn("Uninstall", () => Process.Start(Assembly.GetExecutingAssembly().Location, "--uninstall")),
+            logFilter,
+            logSearch
+        ), gLog);
+        return p;
+    }
+
+    void InspectLog() {
+        var r = gLog.Picked as LogRow;
+        if (r == null) { Say("Select an event row first.", T.Warn); return; }
+        string body = "Time:      " + r.Time.ToString("yyyy-MM-dd HH:mm:ss")
+            + "\r\nResult:    " + r.Kind
+            + "\r\nSummary:   " + r.Text
+            + "\r\nProgram:   " + (r.Program == "" ? "-" : r.Program)
+            + (r.Pid > 0 ? " (PID " + r.Pid + ")" : "")
+            + (r.File != "" ? "\r\nFile:      " + r.File : "")
+            + (r.Access != "" ? "\r\nAccess:    " + r.Access : "")
+            + (r.User != "" ? "\r\nUser:      " + r.User : "")
+            + (r.Publisher != "" ? "\r\nSignature: " + r.Publisher : "")
+            + (r.ParentPath != "" ? "\r\nParent:    " + r.ParentPath : "")
+            + (r.CommandLine != "" ? "\r\nCommand:   " + r.CommandLine : "")
+            + (r.Sha256 != "" ? "\r\nSHA-256:   " + r.Sha256 : "");
+        DarkDialog.ShowDetails(this, "Event Details", body, r.Sha256);
+    }
+
+    void ReadOldLog() {
+        try {
+            if (!File.Exists(en.LogFile)) return;
+            foreach (string l in File.ReadLines(en.LogFile).Reverse().Take(500).Reverse()) {
+                string mainPart = l;
+                string extra = "";
+                int sep = l.IndexOf(" || ", StringComparison.Ordinal);
+                if (sep > 0) {
+                    mainPart = l.Substring(0, sep);
+                    extra = l.Substring(sep + 4);
+                }
+                string[] a = mainPart.Split(new[] { " | " }, 4, StringSplitOptions.None);
+                DateTime t;
+                if (a.Length == 4 && DateTime.TryParse(a[0], out t)) {
+                    var row = new LogRow { Time = t, Kind = a[1], Program = a[2], Text = a[3] };
+                    if (extra != "") {
+                        foreach (string kv in extra.Split(';')) {
+                            string tr = kv.Trim();
+                            int eq = tr.IndexOf('=');
+                            if (eq <= 0) continue;
+                            string k = tr.Substring(0, eq).Trim();
+                            string v = tr.Substring(eq + 1).Trim();
+                            if (k == "file") row.File = v;
+                            else if (k == "access") row.Access = v;
+                            else if (k == "user") row.User = v;
+                            else if (k == "pub") row.Publisher = v;
+                            else if (k == "sha256") row.Sha256 = v;
+                            else if (k == "parent") row.ParentPath = v;
+                            else if (k == "cmd") row.CommandLine = v;
+                            else if (k == "pid") { int pid; if (int.TryParse(v, out pid)) row.Pid = pid; }
+                        }
+                    }
+                    log.Add(row);
+                }
+            }
+        } catch (IOException) { }
+    }
+
+    static Color KindColor(string k) {
+        return k == "Stopped" || k == "Error" ? T.Bad : k == "Alert" ? T.Warn : k == "Fixed" ? T.Good : T.Text;
+    }
+
+    void FillLog() {
+        string q = (logSearch.Text ?? "").Trim().ToLowerInvariant();
+        string kind = logFilter.SelectedItem as string ?? "All";
+        var filtered = Enumerable.Reverse(log).Where(r =>
+            (kind == "All" || string.Equals(r.Kind, kind, StringComparison.OrdinalIgnoreCase))
+            && (q == "" || (r.Text ?? "").ToLowerInvariant().Contains(q)
+                || (r.Program ?? "").ToLowerInvariant().Contains(q)
+                || (r.File ?? "").ToLowerInvariant().Contains(q)))
+            .Take(500)
+            .ToList();
+
+        gLog.Fill(filtered,
+            r => new[] { r.Time.ToString("d MMM, HH:mm:ss"), r.Kind, r.Text, r.Program },
+            r => r.Time.Ticks + "|" + r.Text,
+            r => KindColor(r.Kind));
+    }
+
+    void OnLog(LogRow r) {
+        log.Add(r);
+        if (log.Count > 2000) log.RemoveRange(0, log.Count - 2000);
+        logDirty = true;
+        if (r.Kind == "Stopped" || r.Kind == "Alert" || r.Kind == "Fixed") {
+            tray.ShowBalloonTip(7000,
+                r.Kind == "Stopped" ? "Program stopped" : r.Kind == "Fixed" ? "Protection repaired" : "DecoyGuard alert",
+                (string.IsNullOrEmpty(r.Program) ? "" : r.Program + "\n") + r.Text,
+                r.Kind == "Stopped" ? ToolTipIcon.Error : r.Kind == "Alert" ? ToolTipIcon.Warning : ToolTipIcon.Info);
+        }
+    }
+}
+
+static class Program {
+    static bool OfferInstall() {
+        bool have = File.Exists(Win.InstalledExe);
+        string mine = Win.VersionOf(Win.Me);
+        string text = have
+            ? "Version " + Win.VersionOf(Win.InstalledExe) + " is installed. Replace it with version " + mine + "?\n\nYour settings, trusted apps, and activity log are preserved."
+            : "Install DecoyGuard " + mine + "?\n\nInstall folder:\n" + Path.GetDirectoryName(Win.InstalledExe) + "\n\nProgram Files requires administrator privileges to modify, protecting the binary from standard-user tampering. Choose No to run portably from this folder.";
+        DialogResult r = MessageBox.Show(text, have ? "Update DecoyGuard" : "Install DecoyGuard",
+            have ? MessageBoxButtons.OKCancel : MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        if (r == DialogResult.Cancel) return true;
+        if (r == DialogResult.No) return false;
+        Win.CloseOthers();
+        Win.Install();
+        Process.Start(new ProcessStartInfo(Win.InstalledExe) { UseShellExecute = false });
+        return true;
+    }
+
+    static void Uninstall() {
+        if (!DarkDialog.Ask(null, "Uninstall DecoyGuard",
+            "Uninstall DecoyGuard?\n\nThis removes generated decoy files, deletes DecoyGuard firewall rules, restores Windows auditing settings, and deletes settings and logs.\n\nWindows Firewall and Microsoft Defender stay enabled.",
+            "Uninstall", "Cancel", true)) return;
+
+        Win.CloseOthers();
+        var en = new Engine();
+        var errors = new List<string>();
+        en.Logged += r => { if (r.Kind == "Error") errors.Add(r.Text); };
+        en.RemoveEverything();
+
+        if (errors.Count > 0) {
+            DarkDialog.ShowInfo(null, "DecoyGuard - Uninstall incomplete",
+                "Some changes could not be undone, so DecoyGuard remains installed to prevent orphaned rules.\n\nPlease review and try again:\n\n" + string.Join("\n", errors.ToArray()));
+            return;
+        }
+
+        string msg = "DecoyGuard has been uninstalled." + (Logic.Same(Win.Me, Win.InstalledExe) ? "" : "\n\nYou can also delete this folder:\n" + Path.GetDirectoryName(Win.Me));
+        DarkDialog.ShowInfo(null, "DecoyGuard", msg);
+        // Schedule self-deletion ONLY AFTER the confirmation dialog has closed (fixes the 4-second lock race).
+        Win.DeleteInstall(en.StateDir);
+    }
+
+    [STAThread]
+    static void Main(string[] a) {
+        if (a.Length == 2 && (a[0] == "--test-read" || a[0] == "--read")) {
+            try { File.ReadAllText(a[1]); } catch { }
+            Thread.Sleep(4000);
+            return;
+        }
+
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) T.S = g.DpiX / 96f;
+
+        try {
+            if (a.Contains("--uninstall")) { Uninstall(); return; }
+            if (!a.Contains("--tray") && !Logic.Same(Win.Me, Win.InstalledExe) && OfferInstall()) return;
+        } catch (Exception x) {
+            DarkDialog.ShowInfo(null, "DecoyGuard", "Setup could not finish:\n\n" + x.Message);
+            return;
+        }
+
+        bool mine;
+        using (EventWaitHandle show = Win.CreateSingleInstanceEvent(out mine)) {
+            if (!mine) { show.Set(); return; }
+            Application.ThreadException += (s, e) => DarkDialog.ShowInfo(null, "DecoyGuard Error", e.Exception.Message);
+            Main m;
+            try { m = new Main(new Engine(), a.Contains("--tray")); }
+            catch (Exception x) { DarkDialog.ShowInfo(null, "DecoyGuard", "DecoyGuard could not start:\n\n" + x.Message); return; }
+            new Thread(() => {
+                while (true) {
+                    try { show.WaitOne(); m.BeginInvoke(new Action(m.Reveal)); }
+                    catch { return; }
+                }
+            }) { IsBackground = true }.Start();
+            Application.Run(m);
+        }
+    }
+}
+}
