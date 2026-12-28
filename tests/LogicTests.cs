@@ -145,6 +145,8 @@ class LogicTests {
         Check("PortKey distinguishes ports on same binary", Logic.PortKey(p1) != Logic.PortKey(p2));
         Check("PortKey distinguishes TCP vs UDP same port", Logic.PortKey(p1) != Logic.PortKey(new NetRow { Proto = "UDP", LocalPort = 8080, Path = @"C:\App\srv.exe" }));
         Check("IsOpenPort includes UDP listening", Logic.IsOpenPort(pUdp));
+        var ear = new NetRow { Proto = "TCP", State = "Listening", Local = "0.0.0.0", LocalPort = 4444, Path = @"C:\T\a.exe" };
+        Check("Only unsigned TCP listeners raise an alert", Logic.IsUnknownListener(ear, false, f) && !Logic.IsUnknownListener(ear, true, f) && !Logic.IsUnknownListener(pUdp, false, f));
         Check("IsOutside includes Connecting state", Logic.IsOutside(pConn));
 
         // Audit policy parser
