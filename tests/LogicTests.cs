@@ -33,6 +33,7 @@ class LogicTests {
     static void RunPureLogicTests() {
         Console.WriteLine("[Pure Logic Unit Tests]");
         Folders f = TestFolders();
+        RunSafeRuleTests(f);
         var decoys = new List<string> { @"C:\Users\Alice\Documents\00_Account_Recovery_Codes.txt" };
         var chromeLogin = new BrowserWatch { Path = @"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\Login Data", Family = "chrome" };
         var edgeCookies = new BrowserWatch { Path = @"C:\Users\Alice\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies", Family = "edge" };
@@ -144,6 +145,8 @@ class LogicTests {
         Check("PortKey distinguishes ports on same binary", Logic.PortKey(p1) != Logic.PortKey(p2));
         Check("PortKey distinguishes TCP vs UDP same port", Logic.PortKey(p1) != Logic.PortKey(new NetRow { Proto = "UDP", LocalPort = 8080, Path = @"C:\App\srv.exe" }));
         Check("IsOpenPort includes UDP listening", Logic.IsOpenPort(pUdp));
+        var ear = new NetRow { Proto = "TCP", State = "Listening", Local = "0.0.0.0", LocalPort = 4444, Path = @"C:\T\a.exe" };
+        Check("Only unsigned TCP listeners raise an alert", Logic.IsUnknownListener(ear, false, f) && !Logic.IsUnknownListener(ear, true, f) && !Logic.IsUnknownListener(pUdp, false, f));
         Check("IsOutside includes Connecting state", Logic.IsOutside(pConn));
 
         // Audit policy parser
@@ -373,6 +376,59 @@ class LogicTests {
         } finally {
             try { if (Directory.Exists(qRoot)) Directory.Delete(qRoot, true); } catch { }
         }
+    }
+
+    // Rules added in 3.4
+    static void RunSafeRuleTests(Folders f) {
+        var decoys = new List<string> { @"C:\Users\Alice\Documents\d.txt" };
+        var login = new BrowserWatch { Path = @"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\Login Data", Family = "chrome" };
+        Func<string, string, SigInfo, Verdict> D = (file, prog, sig) => Logic.Decide(new FileAccessEvent { File = file, ProgramPath = prog, Pid = 9, AccessMask = "0x1" }, decoys, new[] { login }, new string[0], sig, true, 1, f);
+        string chrome = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        Check("Unknown program is stopped without waiting for its signature", D(login.Path, @"C:\T\a.exe", Logic.BestCaseSig) == Verdict.Stop);
+        Check("Chrome is never stopped before its signature is checked", D(login.Path, chrome, Logic.BestCaseSig) == Verdict.Ignore);
+        Check("Chrome's path without a signature is stopped", D(login.Path, chrome, null) == Verdict.Stop);
+        Check("Admin-only folders", Logic.IsAdminOnlyFolder(chrome, f) && !Logic.IsAdminOnlyFolder(@"C:\Users\Alice\x.exe", f));
+        Check("Defender and DecoyGuard count as protection", Logic.IsProtection(@"C:\ProgramData\Microsoft\Windows Defender\Platform\4.1\MsMpEng.exe", f) && Logic.IsProtection(@"C:\Program Files\DecoyGuard\DecoyGuard.exe", f) && !Logic.IsProtection(chrome, f));
+        Check("Windows' own services are hidden, others shown", !Logic.ShowService(@"C:\Windows\System32\a.dll", "a", f) && Logic.ShowService(@"C:\T\a.exe", "a", f) && Logic.ShowService(@"C:\Windows\Temp\a.exe", "a", f));
+
+        var task = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = @"C:\v2.exe", TargetPath = @"C:\v2.exe" };
+        var old = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = @"C:\v1.exe", TargetPath = @"C:\v1.exe" };
+        var known = new[] { Logic.DeepKey(old) };
+        Check("Signed update of a known task is quiet", !Logic.IsNewStartup(task, known, p => true));
+        Check("Unsigned swap in a known task alerts", Logic.IsNewStartup(task, known, p => false));
+        Check("New task alerts", Logic.IsNewStartup(task, new string[0], p => true));
+        var script = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = "powershell.exe -File x.ps1", TargetPath = "powershell.exe" };
+        Check("Known task turned into a script alerts", Logic.IsNewStartup(script, known, p => true));
+
+        using (var rsa = new System.Security.Cryptography.RSACryptoServiceProvider(2048)) using (var other = new System.Security.Cryptography.RSACryptoServiceProvider(2048)) {
+            rsa.PersistKeyInCsp = other.PersistKeyInCsp = false;
+            byte[] data = { 1, 2, 3 }, sig = rsa.SignData(data, "SHA256");
+            string pub = rsa.ToXmlString(false);
+            Check("Signed update accepted", Logic.VerifyUpdate(data, sig, pub));
+            Check("Changed update refused", !Logic.VerifyUpdate(new byte[] { 1, 2, 4 }, sig, pub));
+            Check("Other key refused", !Logic.VerifyUpdate(data, other.SignData(data, "SHA256"), pub));
+            Check("Missing key or signature refused", !Logic.VerifyUpdate(data, sig, "") && !Logic.VerifyUpdate(data, null, pub));
+        }
+        string ghJson = "{\"tag_name\":\"v9.0.0\",\"body\":\"x\",\"assets\":[{\"name\":\"DecoyGuard.exe.sig\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v9/DecoyGuard.exe.sig\"},{\"name\":\"DecoyGuard.exe\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v9/DecoyGuard.exe\"}]}";
+        ReleaseInfo rel = Logic.ParseGitHubRelease(ghJson, "3.4.0.0", "o", "r");
+        Check("Release signature is found", rel != null && rel.SignatureUrl.EndsWith(".exe.sig") && rel.DownloadUrl.EndsWith(".exe"));
+
+        int pid;
+        Check("GPU counter name", Logic.ParseGpuName("pid_1234_luid_0x0_0x1_phys_0_eng_3_engtype_3D", out pid) && pid == 1234 && !Logic.ParseGpuName("_Total", out pid));
+        var use = Logic.Usage(new List<ProcUse> { new ProcUse { Pid = 1, Name = "a", Path = "P", Start = 5 }, new ProcUse { Pid = 2, Name = "a", Path = "p", Start = 5 }, new ProcUse { Pid = 3, Name = "r", Start = 1 } },
+            new List<ProcUse> { new ProcUse { Pid = 1, Name = "a", Path = "P", Start = 5, CpuTicks = 200 }, new ProcUse { Pid = 2, Name = "a", Path = "p", Start = 5, CpuTicks = 100 }, new ProcUse { Pid = 3, Name = "r", Start = 9, CpuTicks = 900 } }, 100, 4, new Dictionary<int, double> { { 2, 90 } });
+        Check("CPU use adds copies and ignores reused numbers", use.First(x => x.Name == "a").Cpu == 75 && use.First(x => x.Name == "a").Pid == 2 && use.First(x => x.Name == "r").Cpu == 0);
+        Func<double, UseRow[]> S = g => new[] { new UseRow { Name = "m", Path = "M", Gpu = g } };
+        var bt = new BusyTracker();
+        int at = 0;
+        for (int i = 1; i <= 25 && at == 0; i++) if (bt.Add(S(i % 6 == 0 ? 0 : 88)).Count > 0) at = i;
+        Check("Steady GPU miner found after about 10 minutes", at == 19, "sample " + at);
+        bt = new BusyTracker();
+        at = 0;
+        for (int i = 1; i <= 200; i++) if (bt.Add(S(i % 2 == 0 ? 88 : 0)).Count > 0) at = i;
+        Check("On-and-off work is not reported", at == 0);
+        var pr = new UseRow { Name = "p", Path = @"C:\Program Files\Adobe\x.exe" };
+        Check("Only signed Adobe apps are expected to be busy", Logic.BusyExpected(pr, "Adobe Inc.", f) && !Logic.BusyExpected(pr, null, f));
     }
 
     static int Main() {

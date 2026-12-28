@@ -38,7 +38,7 @@ public class ProcInfo {
 }
 
 // Everything that talks to Windows. DecoyGuard opens no listening port and contacts no remote server.
-public static class Win {
+public static partial class Win {
     public const string FileAudit = "{0CCE921D-69AE-11D9-BED3-505054503030}";
     public const string GitHubOwner = "mr-unknown-here";
     public const string GitHubRepo = "DecoyGuard";
@@ -133,14 +133,6 @@ public static class Win {
             }
             return p.ExitCode;
         }
-    }
-
-    public static string PrepareStateDir() {
-        string dir = Path.Combine(Folders().ProgramData, "DecoyGuard");
-        Directory.CreateDirectory(dir);
-        // Only Administrators and SYSTEM may read or modify decoys, trusted apps, settings, and logs.
-        Run(Sys("icacls.exe"), "\"" + dir + "\" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F");
-        return dir;
     }
 
     // Secure single-instance handle so non-admin processes cannot squat on the name and block DecoyGuard from starting.
@@ -271,39 +263,6 @@ public static class Win {
             if (info.ParentPid > 4) info.ParentPath = ProgramPath(info.ParentPid);
         } catch { }
         return info;
-    }
-
-    // Freezes first (stops sending immediately), then kills it and safe non-critical descendants.
-    public static string Kill(int pid, string expectedPath) {
-        int ownPid = Process.GetCurrentProcess().Id;
-        if (pid <= 4 || pid == ownPid) return "protected process";
-        IntPtr h = OpenProcess(0x1000 | 0x0800 | 0x0001, false, pid);
-        if (h == IntPtr.Zero) return "it had already closed or could not be opened";
-        try {
-            if (!Logic.Same(PathOf(h), expectedPath)) return "it had already closed";
-            string r = NtSuspendProcess(h) == 0 ? "frozen, " : "";
-            var kids = new List<int>();
-            try { kids = Descendants(pid); } catch { }
-            r += TerminateProcess(h, 1) ? "killed" : "KILL FAILED";
-            Folders f = Folders();
-            int kidsKilled = 0;
-            foreach (int k in kids) {
-                if (k <= 4 || k == ownPid) continue;
-                IntPtr c = OpenProcess(0x1000 | 0x0001, false, k);
-                if (c == IntPtr.Zero) continue;
-                try {
-                    string kp = PathOf(c);
-                    if (kp == "" || Logic.IsCritical(kp, f) || Logic.IsDefender(kp, f)) continue;
-                    if (TerminateProcess(c, 1)) kidsKilled++;
-                } finally {
-                    CloseHandle(c);
-                }
-            }
-            if (kidsKilled > 0) r += " (+" + kidsKilled + " child)";
-            return r;
-        } finally {
-            CloseHandle(h);
-        }
     }
 
     static List<int> Descendants(int root) {
@@ -1520,20 +1479,14 @@ public static class Win {
             }
         } catch { }
 
-        // 4. Scheduled Tasks (both Enabled and Disabled non-system tasks)
-        try {
-            object sched = Com("Schedule.Service");
-            Call(sched, "Connect");
-            object root = Call(sched, "GetFolder", @"\");
-            Folders f = Folders();
-            WalkTasks(root, @"\", f, l, 0);
-        } catch { }
+        // 4. Scheduled tasks, services and hidden WMI events
+        l.AddRange(StartupDeep());
 
         // Deduplicate by stable Key
         var dedup = new List<StartupItem>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (StartupItem item in l) {
-            if (seen.Add(item.Key)) dedup.Add(item);
+            if (seen.Add(item.Key + "|" + item.Command)) dedup.Add(item); // a task can run several commands
         }
 
         // Snapshot running processes once so every item shows accurate live Running state
@@ -1570,7 +1523,7 @@ public static class Win {
     static void WalkTasks(object folder, string folderPath, Folders f, List<StartupItem> outList, int depth) {
         if (depth > 8 || outList.Count > 500) return;
         try {
-            object tasks = Call(folder, "GetTasks", 0);
+            object tasks = Call(folder, "GetTasks", 1); // 1 = include hidden tasks
             foreach (object t in (IEnumerable)tasks) {
                 try {
                     bool enabled = (bool)Get(t, "Enabled");
@@ -1632,6 +1585,8 @@ public static class Win {
 
     public static void SetStartupEnabled(StartupItem item, bool enable) {
         if (item == null || !item.CanToggle) throw new Exception("This startup entry cannot be toggled here.");
+        if (!enable && (Logic.IsProtection(item.TargetPath, Folders()) || Logic.IsProtection(item.Path, Folders()))) throw new Exception("This is part of your protection, so it stays on.");
+        if (item.Kind == "Service") { SetServiceEnabled(item.ValueName, enable); return; }
 
         if (item.Kind == "Run" || item.Kind == "StartupFolder") {
             if (string.IsNullOrEmpty(item.ApprovedSubKey) || string.IsNullOrEmpty(item.ValueName)) {
@@ -1703,6 +1658,7 @@ public static class Win {
 
     public static void StartStartupApp(StartupItem item) {
         if (item == null) throw new Exception("No startup item selected.");
+        if (item.Kind == "Service" || item.Kind == "WMI" || item.Kind == "Winlogon") throw new Exception("This kind of entry cannot be started from here.");
         if (item.Kind == "ScheduledTask") {
             int rc = Run(Sys("schtasks.exe"), "/run /tn \"" + item.ValueName + "\"");
             if (rc != 0) throw new Exception("Could not start scheduled task (exit " + rc + ").");
@@ -1739,10 +1695,7 @@ public static class Win {
             else rest = "";
         }
         if (!string.IsNullOrEmpty(rest)) {
-            var psi = new ProcessStartInfo(targetPath, rest);
-            psi.UseShellExecute = false;
-            psi.WorkingDirectory = Path.GetDirectoryName(targetPath);
-            Process.Start(psi);
+            StartAsUser(targetPath, rest); // never with DecoyGuard's administrator rights
         } else {
             OpenUrlSafe(targetPath);
         }
@@ -1770,6 +1723,7 @@ public static class Win {
         if (rel == null || !Logic.IsTrustedDownloadUrl(rel.DownloadUrl, GitHubOwner, GitHubRepo)) {
             throw new Exception("Update download URL is missing or not from GitHub.");
         }
+        if (!CanInstallUpdate(rel)) throw new Exception("This release is not signed, so it cannot be installed automatically.");
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
         string staged = Path.Combine(stateDir, "update-staging.exe");
         if (File.Exists(staged)) { try { File.Delete(staged); } catch { } }
@@ -1812,12 +1766,11 @@ public static class Win {
                 }
             }
 
-            if (!string.IsNullOrEmpty(rel.ExpectedSha256)) {
-                string actual = Sha256(staged);
-                if (!string.Equals(actual, rel.ExpectedSha256, StringComparison.OrdinalIgnoreCase)) {
-                    throw new Exception("Download integrity check failed (SHA-256 mismatch).");
-                }
+            if (!string.Equals(Sha256(staged), rel.ExpectedSha256, StringComparison.OrdinalIgnoreCase)) {
+                throw new Exception("Download integrity check failed (SHA-256 mismatch).");
             }
+            // The checksum lives on GitHub next to the file. The signature proves the owner of the offline key approved it.
+            VerifyDownloadedUpdate(staged, rel);
 
             string newVer = VersionOf(staged);
             if (!Logic.IsNewerVersion(VersionOf(Me), newVer)) {
@@ -1916,77 +1869,6 @@ public static class Win {
         }
     }
 
-    // ---- Quarantine Vault (neutralizes first 4KB via XOR 0x5A so files cannot execute) ----
-    const byte QuarantineXor = 0x5A;
-    const int QuarantineXorMax = 4096;
-
-    static void ToggleXorHeader(string filePath, int xorLen) {
-        if (xorLen <= 0) return;
-        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
-            int n = (int)Math.Min(xorLen, fs.Length);
-            if (n <= 0) return;
-            byte[] buf = new byte[n];
-            int read = fs.Read(buf, 0, n);
-            for (int i = 0; i < read; i++) buf[i] ^= QuarantineXor;
-            fs.Position = 0;
-            fs.Write(buf, 0, read);
-        }
-    }
-
-    public static QuarantineItem QuarantineFile(string sourcePath, string vaultDir, string reason) {
-        string np = Logic.NormalizePath(sourcePath);
-        if (string.IsNullOrEmpty(np) || !File.Exists(np)) throw new Exception("File not found: " + np);
-        if (!Logic.CanQuarantine(np, CheckSignature(np), Folders(), Me, false)) {
-            throw new Exception("Protected Windows or DecoyGuard file cannot be quarantined.");
-        }
-
-        Directory.CreateDirectory(vaultDir);
-        string sha = Sha256(np);
-        long size = new FileInfo(np).Length;
-        int xorLen = (int)Math.Min(size, QuarantineXorMax);
-        string id = DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-        string vaultFile = Path.Combine(vaultDir, id + ".dgq");
-        string metaFile = Path.Combine(vaultDir, id + ".meta");
-        DateTime now = DateTime.Now;
-
-        File.Copy(np, vaultFile, true);
-        ToggleXorHeader(vaultFile, xorLen);
-
-        File.WriteAllLines(metaFile, new[] {
-            "id=" + id,
-            "originalPath=" + np,
-            "reason=" + (reason ?? "").Replace('\r', ' ').Replace('\n', ' '),
-            "sha256=" + sha,
-            "time=" + now.ToString("o"),
-            "size=" + size,
-            "xorLen=" + xorLen
-        }, Encoding.UTF8);
-
-        try {
-            FileAttributes attrs = File.GetAttributes(np);
-            if ((attrs & (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System)) != 0) {
-                File.SetAttributes(np, FileAttributes.Normal);
-            }
-            File.Delete(np);
-        } catch (Exception x) {
-            try { File.Delete(vaultFile); } catch { }
-            try { File.Delete(metaFile); } catch { }
-            throw new Exception("Could not remove original file (still locked?): " + x.Message);
-        }
-
-        return new QuarantineItem {
-            Id = id,
-            OriginalPath = np,
-            Reason = reason ?? "",
-            Sha256 = sha,
-            VaultFile = vaultFile,
-            MetaFile = metaFile,
-            Time = now,
-            Size = size,
-            XorLen = xorLen
-        };
-    }
-
     public static List<QuarantineItem> ListQuarantine(string vaultDir) {
         var list = new List<QuarantineItem>();
         if (string.IsNullOrEmpty(vaultDir) || !Directory.Exists(vaultDir)) return list;
@@ -2023,30 +1905,6 @@ public static class Win {
             } catch { }
         }
         return list.OrderByDescending(x => x.Time).ToList();
-    }
-
-    public static void RestoreQuarantine(QuarantineItem item) {
-        if (item == null || string.IsNullOrEmpty(item.VaultFile) || !File.Exists(item.VaultFile)) {
-            throw new Exception("Quarantined file data is missing.");
-        }
-        if (File.Exists(item.OriginalPath)) {
-            throw new Exception("A file already exists at the original location. Move or delete it first.");
-        }
-        string parent = Path.GetDirectoryName(item.OriginalPath);
-        if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
-
-        File.Copy(item.VaultFile, item.OriginalPath, false);
-        ToggleXorHeader(item.OriginalPath, item.XorLen);
-
-        if (!string.IsNullOrEmpty(item.Sha256)) {
-            string actual = Sha256(item.OriginalPath);
-            if (!string.Equals(actual, item.Sha256, StringComparison.OrdinalIgnoreCase)) {
-                try { File.Delete(item.OriginalPath); } catch { }
-                throw new Exception("Restored file checksum mismatch — vault file may be damaged.");
-            }
-        }
-        try { File.Delete(item.VaultFile); } catch { }
-        try { File.Delete(item.MetaFile); } catch { }
     }
 
     public static void DeleteQuarantine(QuarantineItem item) {
@@ -2336,7 +2194,7 @@ public static class Win {
 
         // 3. Suspicious attack shells
         foreach (LiveThreat sh in FindSuspiciousShells()) {
-            if (!string.IsNullOrEmpty(sh.Path) && trustSet.Contains(sh.Path)) continue;
+            if (trustSet.Contains(Logic.ShellQuietKey(sh.CommandLine))) continue;
             list.Add(sh);
         }
 

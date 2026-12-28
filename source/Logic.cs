@@ -71,6 +71,7 @@ public class ReleaseInfo {
     public string HtmlUrl = "";
     public string DownloadUrl = "";
     public string ExpectedSha256 = "";
+    public string SignatureUrl = "";
     public string Notes = "";
     public bool IsNewer;
 }
@@ -230,7 +231,7 @@ public class Folders {
 }
 
 // Pure rules only: nothing here touches Windows, so all of it is unit-testable.
-public static class Logic {
+public static partial class Logic {
     static readonly string[] CriticalSys32 = {
         "csrss", "wininit", "winlogon", "services", "lsass", "lsaiso", "smss", "svchost",
         "dwm", "fontdrvhost", "sihost", "taskhostw", "RuntimeBroker", "spoolsv", "dllhost",
@@ -560,6 +561,11 @@ public static class Logic {
             && !string.IsNullOrEmpty(r.Remote) && !IsLoopback(r.Remote);
     }
 
+    // Browsers, games and calls open UDP ports all day, and signed programs may listen. Only an unsigned program waiting for connections is worth telling anyone about.
+    public static bool IsUnknownListener(NetRow r, bool signed, Folders f) {
+        return IsOpenPort(r) && r.Proto == "TCP" && !string.IsNullOrEmpty(r.Path) && !signed && !IsDefender(r.Path, f) && !IsProtection(r.Path, f);
+    }
+
     public static string PortKey(NetRow r) {
         if (r == null) return "";
         string who = string.IsNullOrEmpty(r.Path) ? (r.Name ?? "") : NormalizePath(r.Path);
@@ -741,13 +747,14 @@ public static class Logic {
             Version v = NormalizeVersion(dto.TagName);
             if (v == null) return null;
 
-            string downloadUrl = "";
+            string downloadUrl = "", signatureUrl = "";
             if (dto.Assets != null) {
                 for (int i = 0; i < dto.Assets.Length; i++) {
                     GhAssetDto a = dto.Assets[i];
                     if (a != null && string.Equals(a.Name, "DecoyGuard.exe", StringComparison.OrdinalIgnoreCase)) {
                         downloadUrl = a.BrowserDownloadUrl ?? "";
-                        break;
+                    } else if (a != null && string.Equals(a.Name, "DecoyGuard.exe.sig", StringComparison.OrdinalIgnoreCase)) {
+                        signatureUrl = a.BrowserDownloadUrl ?? "";
                     }
                 }
             }
@@ -759,6 +766,7 @@ public static class Logic {
                 Version = v.ToString(3),
                 HtmlUrl = dto.HtmlUrl ?? "",
                 DownloadUrl = downloadUrl,
+                SignatureUrl = signatureUrl,
                 ExpectedSha256 = ExtractSha256ForAsset(body, "DecoyGuard.exe"),
                 Notes = body,
                 IsNewer = IsNewerVersion(currentVer, dto.TagName)
