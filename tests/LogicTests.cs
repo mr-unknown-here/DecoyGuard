@@ -390,6 +390,7 @@ class LogicTests {
         Check("Admin-only folders", Logic.IsAdminOnlyFolder(chrome, f) && !Logic.IsAdminOnlyFolder(@"C:\Users\Alice\x.exe", f));
         Check("Defender and DecoyGuard count as protection", Logic.IsProtection(@"C:\ProgramData\Microsoft\Windows Defender\Platform\4.1\MsMpEng.exe", f) && Logic.IsProtection(@"C:\Program Files\DecoyGuard\DecoyGuard.exe", f) && !Logic.IsProtection(chrome, f));
         Check("Windows' own services are hidden, others shown", !Logic.ShowService(@"C:\Windows\System32\a.dll", "a", f) && Logic.ShowService(@"C:\T\a.exe", "a", f) && Logic.ShowService(@"C:\Windows\Temp\a.exe", "a", f));
+        Check("Services running cmd or powershell are shown", Logic.ShowService(@"C:\Windows\System32\cmd.exe", @"C:\Windows\System32\cmd.exe /c C:\T\rat.exe", f) && Logic.ShowService(@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -File x.ps1", f));
 
         var task = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = @"C:\v2.exe", TargetPath = @"C:\v2.exe" };
         var old = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = @"C:\v1.exe", TargetPath = @"C:\v1.exe" };
@@ -399,6 +400,8 @@ class LogicTests {
         Check("New task alerts", Logic.IsNewStartup(task, new string[0], p => true));
         var script = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = "powershell.exe -File x.ps1", TargetPath = "powershell.exe" };
         Check("Known task turned into a script alerts", Logic.IsNewStartup(script, known, p => true));
+        var taskUpper = new StartupItem { Kind = "ScheduledTask", Name = "Upd", Command = @"c:\v1.exe", TargetPath = @"c:\v1.exe" };
+        Check("Known task with different path casing is quiet", !Logic.IsNewStartup(taskUpper, known, p => false));
 
         using (var rsa = new System.Security.Cryptography.RSACryptoServiceProvider(2048)) using (var other = new System.Security.Cryptography.RSACryptoServiceProvider(2048)) {
             rsa.PersistKeyInCsp = other.PersistKeyInCsp = false;
@@ -415,6 +418,11 @@ class LogicTests {
 
         int pid;
         Check("GPU counter name", Logic.ParseGpuName("pid_1234_luid_0x0_0x1_phys_0_eng_3_engtype_3D", out pid) && pid == 1234 && !Logic.ParseGpuName("_Total", out pid));
+        Check("GPU counter ignores video playback and copy engines",
+            Logic.ParseGpuName("pid_1234_luid_0x0_0x1_phys_0_eng_3_engtype_Compute_0", out pid) && pid == 1234
+            && !Logic.ParseGpuName("pid_1234_luid_0x0_0x1_phys_0_eng_1_engtype_VideoDecode", out pid)
+            && !Logic.ParseGpuName("pid_1234_luid_0x0_0x1_phys_0_eng_2_engtype_VideoProcessing", out pid)
+            && !Logic.ParseGpuName("pid_1234_luid_0x0_0x1_phys_0_eng_4_engtype_Copy", out pid));
         var use = Logic.Usage(new List<ProcUse> { new ProcUse { Pid = 1, Name = "a", Path = "P", Start = 5 }, new ProcUse { Pid = 2, Name = "a", Path = "p", Start = 5 }, new ProcUse { Pid = 3, Name = "r", Start = 1 } },
             new List<ProcUse> { new ProcUse { Pid = 1, Name = "a", Path = "P", Start = 5, CpuTicks = 200 }, new ProcUse { Pid = 2, Name = "a", Path = "p", Start = 5, CpuTicks = 100 }, new ProcUse { Pid = 3, Name = "r", Start = 9, CpuTicks = 900 } }, 100, 4, new Dictionary<int, double> { { 2, 90 } });
         Check("CPU use adds copies and ignores reused numbers", use.First(x => x.Name == "a").Cpu == 75 && use.First(x => x.Name == "a").Pid == 2 && use.First(x => x.Name == "r").Cpu == 0);

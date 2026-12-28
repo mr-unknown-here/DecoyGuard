@@ -11,4 +11,6 @@ set "OUT=%TEMP%\DecoyGuardLive_%RANDOM%.exe"
 "%CSC%" /nologo /target:exe /platform:anycpu /out:"%OUT%" /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Xml.dll /r:System.Runtime.Serialization.dll source\Logic.cs source\LogicSafe.cs source\Win.cs source\WinSafe.cs source\UpdateKey.cs source\Engine.cs tests\LiveTests.cs
 if errorlevel 1 exit /b 1
 "%OUT%"
-exit /b %ERRORLEVEL%
+set "RC=%ERRORLEVEL%"
+del "%OUT%" 2>nul
+exit /b %RC%

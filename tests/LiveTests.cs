@@ -50,7 +50,9 @@ class LiveTests {
 
     static void All() {
         string tmp = Path.Combine(Environment.GetEnvironmentVariable("SystemDrive") + "\\", "dglive_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        string link = Path.Combine(tmp, "link"), mine = Path.Combine(tmp, "mine"), into = Path.Combine(tmp, "win");
         Directory.CreateDirectory(tmp);
+        try {
         Folders f = Win.Folders();
 
         // Settings folder from an old version, readable by every program
@@ -66,14 +68,13 @@ class LiveTests {
         Check("Settings from 3.3 are kept", en.GetTrusted().Contains(@"C:\Tools\Old.exe"));
 
         // Folder links must not redirect quarantine or restore
-        string real = Path.Combine(tmp, "real"), link = Path.Combine(tmp, "link"), vault = Path.Combine(tmp, "vault"), victim = Path.Combine(real, "victim.exe");
+        string real = Path.Combine(tmp, "real"), vault = Path.Combine(tmp, "vault"), victim = Path.Combine(real, "victim.exe");
         Directory.CreateDirectory(real);
         File.WriteAllText(victim, "keep me");
         Run("cmd.exe", "/c mklink /J \"" + link + "\" \"" + real + "\"");
         string why = "";
         try { Win.QuarantineFile(Path.Combine(link, "victim.exe"), vault, "test"); } catch (Exception x) { why = x.Message; }
         Check("Quarantine refuses a folder link", why.Contains("folder link") && File.Exists(victim), why);
-        string mine = Path.Combine(tmp, "mine");
         Directory.CreateDirectory(mine);
         string sample = Path.Combine(mine, "new.exe");
         File.WriteAllText(sample, "sample");
@@ -84,7 +85,6 @@ class LiveTests {
         try { Win.RestoreQuarantine(q); } catch (Exception x) { why = x.Message; }
         Check("Restore refuses a swapped folder", why.Contains("somewhere else") && !File.Exists(Path.Combine(real, "new.exe")) && File.Exists(q.VaultFile), why);
         why = "";
-        string into = Path.Combine(tmp, "win");
         Run("cmd.exe", "/c mklink /J \"" + into + "\" \"" + Path.Combine(f.Windows, "Temp") + "\"");
         try { Win.CreateUserFile(Path.Combine(into, "dg_test.txt"), new byte[] { 1 }); } catch (Exception x) { why = x.Message; }
         Check("Decoys cannot be planted inside Windows", why.Contains("protected") && !File.Exists(Path.Combine(f.Windows, @"Temp\dg_test.txt")), why);
@@ -148,5 +148,11 @@ class LiveTests {
         en.RemoveEverything();
         Check("Remove everything cleans up", !decoys.Any(File.Exists) && Win.Blocked().Count == 0 && !en.Watching);
         lock (log) Check("No errors were logged", !log.Any(r => r.Kind == "Error"));
+        } finally {
+            foreach (string j in new[] { link, mine, into }) {
+                try { if (Directory.Exists(j)) Directory.Delete(j); } catch { }
+            }
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+        }
     }
 }
