@@ -1027,7 +1027,7 @@ class Main : Form {
             tFw.Set(en.FirewallOn ? "Windows Firewall is on" : "Windows Firewall is OFF", en.FirewallOn ? T.Good : T.Bad);
             if (!en.FirewallOn) bad.Add("firewall is off");
 
-            tPorts.Set(en.BlockInbound ? "All incoming blocked" : en.OpenPorts + (en.OpenPorts == 1 ? " port" : " ports") + " listening", en.BlockInbound ? T.Good : T.Muted);
+            tPorts.Set(en.BlockInbound ? "All incoming blocked" : en.OpenPorts == 0 ? "Nothing unknown" : en.OpenPorts + " unknown, check Network", en.BlockInbound || en.OpenPorts == 0 ? T.Good : T.Warn);
 
             if (!en.Watching) bad.Add("Decoy guard is off");
             else if (!en.AuditHealthy) bad.Add("audit rule repair needed");
@@ -1468,7 +1468,7 @@ class Main : Form {
 
         int odd = list.Count(x => x.Odd);
         if (netMode == "ports") {
-            netNote.Text = list.Count + " listening socket(s) (TCP & UDP). Windows Firewall still filters inbound access.";
+            netNote.Text = "Open ports are normal. You only need to look at orange rows, and only if you do not know the program.";
             netNote.ForeColor = T.Muted;
         } else if (netMode == "hist") {
             netNote.Text = list.Count + " recent outbound connection(s) captured passively (max 200). Domains come strictly from local Windows DNS cache.";
@@ -2220,7 +2220,7 @@ class Main : Form {
                 }
                 string[] a = mainPart.Split(new[] { " | " }, 4, StringSplitOptions.None);
                 DateTime t;
-                if (a.Length == 4 && DateTime.TryParse(a[0], out t)) {
+                if (a.Length == 4 && DateTime.TryParse(a[0], out t) && !a[3].EndsWith(" to the network.")) { // old port noise
                     var row = new LogRow { Time = t, Kind = a[1], Program = a[2], Text = a[3] };
                     if (extra != "") {
                         foreach (string kv in extra.Split(';')) {
@@ -2246,7 +2246,7 @@ class Main : Form {
     }
 
     static Color KindColor(string k) {
-        return k == "Stopped" || k == "Error" ? T.Bad : k == "Alert" ? T.Warn : k == "Fixed" ? T.Good : T.Text;
+        return k == "Stopped" || k == "Error" ? T.Bad : k == "Alert" ? T.Warn : k == "Fixed" || k == "Passed" ? T.Good : T.Text;
     }
 
     void FillLog() {
@@ -2270,9 +2270,9 @@ class Main : Form {
         log.Add(r);
         if (log.Count > 2000) log.RemoveRange(0, log.Count - 2000);
         logDirty = true;
-        if (r.Kind == "Stopped" || r.Kind == "Alert" || r.Kind == "Fixed") {
+        if (r.Kind == "Stopped" || r.Kind == "Alert" || r.Kind == "Fixed" || r.Kind == "Passed") {
             tray.ShowBalloonTip(7000,
-                r.Kind == "Stopped" ? "Program stopped" : r.Kind == "Fixed" ? "Protection repaired" : "DecoyGuard alert",
+                r.Kind == "Passed" ? "Test passed" : r.Kind == "Stopped" ? "Program stopped" : r.Kind == "Fixed" ? "Protection repaired" : "DecoyGuard alert",
                 (string.IsNullOrEmpty(r.Program) ? "" : r.Program + "\n") + r.Text,
                 r.Kind == "Stopped" ? ToolTipIcon.Error : r.Kind == "Alert" ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }

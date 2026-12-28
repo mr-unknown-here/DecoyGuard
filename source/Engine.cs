@@ -211,7 +211,7 @@ public class Engine {
             decoys = list("decoys");
             customDecoys = list("customDecoys");
             trusted = list("trusted");
-            knownPorts = schema < 3 ? new List<string>() : list("ports");
+            knownPorts = list("ports").Where(x => x.IndexOf('|') < 0).ToList(); // older versions listed every port
             knownStartup = list("startup");
             knownExclusions = list("exclusions");
             knownExtensions = list("knownExtensions");
@@ -411,24 +411,20 @@ public class Engine {
         }
 
         List<NetRow> net = Win.NetworkFast(pidPathCache);
-        var open = net.Where(Logic.IsOpenPort).GroupBy(Logic.PortKey, StringComparer.OrdinalIgnoreCase).ToList();
-        OpenPorts = open.Count;
+        var unknown = net.Where(r => Logic.IsOpenPort(r) && r.Proto == "TCP" && r.Path != "").GroupBy(r => r.Path, StringComparer.OrdinalIgnoreCase).Select(g => g.First())
+            .Where(r => Logic.IsUnknownListener(r, Win.CheckSignature(r.Path).IsTrustedSig, F) && !IsQuiet(r.Path)).ToList();
+        OpenPorts = unknown.Count;
         bool changed = false;
 
         DateTime now = DateTime.Now;
         var outside = net.Where(Logic.IsOutside).ToList();
         bool needDns = false;
         lock (gate) {
-            bool firstPorts = knownPorts.Count == 0;
-            foreach (var g in open) {
-                if (!knownPorts.Contains(g.Key, StringComparer.OrdinalIgnoreCase)) {
-                    knownPorts.Add(g.Key);
-                    changed = true;
-                    if (!firstPorts) {
-                        NetRow r = g.First();
-                        Log("Alert", r.Path, r.Name + " opened " + r.Proto + " port " + r.LocalPort + " to the network.");
-                    }
-                }
+            foreach (NetRow r in unknown) {
+                if (knownPorts.Contains(r.Path, StringComparer.OrdinalIgnoreCase)) continue;
+                knownPorts.Add(r.Path); // told once per program
+                changed = true;
+                Log("Alert", r.Path, "Unknown program '" + r.Name + "' is waiting for connections from other devices. If you do not know it, close it and run a scan.");
             }
             for (int i = 0; i < outside.Count; i++) {
                 NetRow r = outside[i];
@@ -950,8 +946,9 @@ public class Engine {
             ProcInfo pi = Win.GetProcInfo(e.Pid);
             ThreadPool.QueueUserWorkItem(_ => Try("Alert details", () => {
                 LogRow row = Describe(e, pi);
-                row.Kind = "Alert";
-                row.Text = What(e) + ". Alert only — nothing was stopped.";
+                bool test = Logic.Same(e.ProgramPath, Win.Me);
+                row.Kind = test ? "Passed" : "Alert";
+                row.Text = test ? "Test passed. DecoyGuard noticed a program opening a fake file." : What(e) + ". Alert only — nothing was stopped.";
                 EmitLog(row);
             }));
         }
@@ -996,8 +993,8 @@ public class Engine {
                 try { Win.QuarantineFile(e.ProgramPath, QuarantineDir, "Stop mode: touched " + Path.GetFileName(e.File)); done += ", quarantined"; }
                 catch (Exception x) { done += ", not quarantined (" + x.Message + ")"; }
             }
-            row.Kind = "Stopped";
-            row.Text = What(e) + ": " + done + ".";
+            row.Kind = self ? "Passed" : "Stopped";
+            row.Text = self ? "Test passed. DecoyGuard caught and stopped the test program." : What(e) + ": " + done + ".";
             EmitLog(row);
         }));
     }

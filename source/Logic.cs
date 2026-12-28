@@ -561,6 +561,11 @@ public static partial class Logic {
             && !string.IsNullOrEmpty(r.Remote) && !IsLoopback(r.Remote);
     }
 
+    // Browsers, games and calls open UDP ports all day, and signed programs may listen. Only an unsigned program waiting for connections is worth telling anyone about.
+    public static bool IsUnknownListener(NetRow r, bool signed, Folders f) {
+        return IsOpenPort(r) && r.Proto == "TCP" && !string.IsNullOrEmpty(r.Path) && !signed && !IsDefender(r.Path, f) && !IsProtection(r.Path, f);
+    }
+
     public static string PortKey(NetRow r) {
         if (r == null) return "";
         string who = string.IsNullOrEmpty(r.Path) ? (r.Name ?? "") : NormalizePath(r.Path);
