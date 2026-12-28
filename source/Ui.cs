@@ -863,9 +863,9 @@ class Main : Form {
             if (on || Ask("Turn off Decoy guard?\n\nAudit rules will be removed from decoy and browser files, and Windows file auditing will be restored."))
                 Work(on ? "Setting up decoys and auditing..." : "Removing audit rules...", () => en.SetGuard(on));
         });
-        sStop = new SwitchRow("Stop intruders (rapid response)", "", on => {
+        sStop = new SwitchRow("Stop intruders", "", on => {
             if (!on) { if (Ask("Switch to alert only?")) en.SetStopMode(false); }
-            else if (Ask("Rapid response uses Windows Security Event 4663 to detect watched-file access, then immediately freezes, kills, and firewall-blocks untrusted programs.\n\nNote: Event 4663 is post-access detection (not a kernel pre-block), so a very fast infostealer may read bytes before termination. Use Alert Only first to trust any backup/sync apps.", "Enable", "Cancel", true))
+            else if (Ask("Any untrusted app that opens your decoy files or browser passwords will be closed, blocked from the internet, and (if unsigned) quarantined.\n\nDecoyGuard reacts right after an app touches a watched file — it stops intruders fast, though a very quick app could grab a little data first.\n\nUse Alert Only for a day or two first so you can trust your backup or sync apps.", "Enable", "Cancel", true))
                 en.SetStopMode(true);
             ShowState();
         });
@@ -878,11 +878,11 @@ class Main : Form {
         sAuto = new SwitchRow("Start with Windows", "Runs quietly in the notification area when you sign in", on => {
             if (on || Ask("Stop starting with Windows?\n\nDecoyGuard will not run until you launch it manually.")) Work("Changing startup...", () => en.SetAutoStart(on));
         });
-        sUpdates = new SwitchRow("Check for updates on GitHub", "Checks github.com/mr-unknown-here/DecoyGuard over HTTPS. Only releases signed with the release key can be installed", on => {
+        sUpdates = new SwitchRow("Check for updates on GitHub", "Checks GitHub for new versions. Only releases signed with your release key install automatically", on => {
             en.SetAutoCheckUpdates(on);
             ShowState();
         });
-        sThreatWatch = new SwitchRow("Miner & hacker watch", "Alerts on CPU and GPU miners, remote-control tools, reverse tunnels, RDP changes, and attack shells", on => {
+        sThreatWatch = new SwitchRow("Miner & hacker watch", "Alerts on CPU/GPU miners, remote-control apps, RDP turning on, and hidden attack scripts", on => {
             en.SetThreatWatch(on);
             ShowState();
         });
@@ -941,10 +941,10 @@ class Main : Form {
         ReleaseInfo rel = en.AvailableUpdate;
         if (rel == null || !rel.IsNewer) { CheckUpdatesClick(); return; }
         if (!Win.CanInstallUpdate(rel)) {
-            if (Ask("DecoyGuard " + rel.Tag + " is out, but it is not signed with the DecoyGuard release key. It will not be installed automatically, because a stolen GitHub account could have published it.\n\nOpen the release page to look at it yourself?", "Open page", "Cancel")) Win.OpenUrlSafe(Win.ReleasePage);
+            if (Ask("DecoyGuard " + rel.Tag + " is available, but it does not have a verified release signature, so DecoyGuard won't auto-install it for safety.\n\nOpen the GitHub release page to download it yourself?", "Open page", "Cancel")) Win.OpenUrlSafe(Win.ReleasePage);
             return;
         }
-        string hashNote = "The release signature and SHA-256 will be checked first:\n" + rel.ExpectedSha256;
+        string hashNote = "The release signature and download checksum will be verified automatically.";
         if (!Ask("Update DecoyGuard from v" + Win.VersionOf(Win.Me) + " to " + rel.Tag + "?\n\n" + hashNote + "\n\nDecoyGuard will restart automatically once complete.", "Download & Update", "Cancel"))
             return;
 
@@ -1039,7 +1039,7 @@ class Main : Form {
 
             bTitle.Text = cut ? "Network is disconnected" : shieldOk ? "Protection is on" : bad.Count == 1 ? "1 thing needs attention" : bad.Count + " things need attention";
             bSub.Text = cut ? "Click Reconnect to restore your network adapters." : shieldOk
-                ? (en.StopMode ? "Rapid response: freezes, kills, and blocks untrusted access after detection" : "Alert only: notifies you on access, nothing is killed")
+                ? (en.StopMode ? "Untrusted apps touching watched files are closed, blocked, and quarantined" : "Alert only: notifies you on access, nothing is killed")
                 : char.ToUpper(bad[0][0]) + string.Join(", ", bad.ToArray()).Substring(1);
 
             UpdateTrayIcon(shield, shieldOk, cut ? "DecoyGuard - Network CUT" : shieldOk ? (en.StopMode ? "DecoyGuard - Active (Stop mode)" : "DecoyGuard - Active (Alert only)") : "DecoyGuard - " + bad.Count + " issue(s)");
@@ -1048,10 +1048,10 @@ class Main : Form {
         sGuard.Sw.Checked = en.Watching;
         sGuard.Desc = en.Watching
             ? "Watching " + en.DecoyCount + " decoy file(s) and " + en.BrowserFileCount + " browser credential file(s)" + (en.AuditHealthy ? "" : " (repair needed)")
-            : "Watches hidden decoy files and Chromium/Firefox credential stores";
+            : "Watches hidden fake files and your browser passwords and cookies";
         sStop.Sw.Checked = en.StopMode;
         sStop.Desc = en.StopMode
-            ? "On: freezes, kills, and blocks untrusted processes after watched-file access"
+            ? "On: closes, blocks, and quarantines untrusted apps that open watched files"
             : "Off: alerts only (recommended while verifying your trusted apps)";
         sKeep.Sw.Checked = en.KeepOn;
         sIn.Sw.Checked = en.BlockInbound;
@@ -1182,7 +1182,7 @@ class Main : Form {
             Work("Reading Quarantine Vault...", () => { list = en.GetQuarantined(); }, () => {
                 rulesNote.Text = list.Count == 0
                     ? "Quarantine Vault is empty."
-                    : (list.Count + " neutralized file(s) locked in Admin-only Quarantine Vault (.dgq cannot execute).");
+                    : (list.Count + " file(s) locked in Quarantine. They cannot run while locked — restore only if you trust them.");
                 gRules.Fill(list, q => new[] { q.Time.ToString("d MMM, HH:mm"), q.OriginalPath + " — " + q.Reason }, q => q.Id, q => T.Bad);
             });
         } else if (rulesTab == "decoys") {
@@ -1314,7 +1314,7 @@ class Main : Form {
 
     // ---- Network ----
     Panel BuildNetwork() {
-        var p = Page("Network", "Active connections with local DNS domains, open TCP/UDP ports, and short-lived connection history.");
+        var p = Page("Network", "See which apps are using the internet, which ports are open, and recent connections.");
         segNet = new Btn("Connections", () => { netMode = "conn"; LoadNet(); });
         segPort = new Btn("Open ports", () => { netMode = "ports"; LoadNet(); });
         segHist = new Btn("Recent history", () => { netMode = "hist"; LoadNet(); });
@@ -1471,7 +1471,7 @@ class Main : Form {
             netNote.Text = "Open ports are normal. You only need to look at orange rows, and only if you do not know the program.";
             netNote.ForeColor = T.Muted;
         } else if (netMode == "hist") {
-            netNote.Text = list.Count + " recent outbound connection(s) captured passively (max 200). Domains come strictly from local Windows DNS cache.";
+            netNote.Text = list.Count + " recent connection(s) saved (up to 200). Website names come from your PC's own cache.";
             netNote.ForeColor = odd > 0 ? T.Warn : T.Muted;
         } else {
             netNote.Text = odd == 0
@@ -1495,7 +1495,7 @@ class Main : Form {
 
     // ---- Startup ----
     Panel BuildStartup() {
-        var p = Page("Startup apps", "Registry Run, Startup folders (.lnk), Microsoft Store apps, Winlogon, and Scheduled Tasks.");
+        var p = Page("Startup apps", "Apps, services, and tasks that start with Windows. Turn them off at startup, or stop and start them here.");
         startSearch = new SearchBox(170);
         startSearch.TextChanged += (s, e) => RenderStartup();
 
@@ -1622,7 +1622,10 @@ class Main : Form {
                 } else {
                     c = Logic.Describe(target, sig, en.F, out odd);
                 }
-                if (Logic.IsSuspiciousCommand(i.Command) || i.Name.Contains("(modified)")) {
+                if (i.Kind == "WMI") {
+                    odd = true;
+                    c = "SUSPICIOUS: Hidden WMI event";
+                } else if (Logic.IsSuspiciousCommand(i.Command) || i.Name.Contains("(modified)")) {
                     odd = true;
                     c = "SUSPICIOUS: " + c;
                 }
@@ -1921,7 +1924,7 @@ class Main : Form {
 
     // ---- Scan ----
     Panel BuildScan() {
-        var p = Page("Scan", "Check any file before opening it (Signature + Defender + optional VirusTotal), or run a full Defender scan.");
+        var p = Page("Scan", "Check any download before opening it, or run a Microsoft Defender scan.");
         p.AllowDrop = true;
         p.DragEnter += (s, e) => {
             if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
@@ -1988,7 +1991,7 @@ class Main : Form {
 
     void ConfigureVtKey() {
         string next;
-        string msg = "Paste your free VirusTotal API key for live in-app scores (like 0/72 Clean or 14/72 MALICIOUS).\n\nDecoyGuard only sends the file's SHA-256 hash — it NEVER uploads your files. Saved only in Admin-only settings.";
+        string msg = "Paste your free VirusTotal key to see live scores right inside DecoyGuard (like 0/72 Clean or 14/72 MALICIOUS).\n\nDecoyGuard only sends the file's fingerprint — it NEVER uploads your actual files.";
         if (DarkDialog.PromptSecret(this, "VirusTotal API Key (Optional)", msg, en.GetVtApiKey(), "https://www.virustotal.com/gui/my-apikey", "Get free API key", out next)) {
             Work("Saving setting...", () => en.SetVtApiKey(next), () => {
                 btnVtKey.Text = en.HasVtKey ? "VT key: Set" : "VirusTotal key";

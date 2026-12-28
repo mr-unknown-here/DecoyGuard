@@ -30,7 +30,7 @@ public class DecoyStatus {
     public string State {
         get {
             if (!Exists) return "Missing";
-            if (!Audited) return "SACL missing";
+            if (!Audited) return "Needs repair";
             return "Protected";
         }
     }
@@ -986,13 +986,32 @@ public class Engine {
             try { Win.Block(e.ProgramPath); done += ", internet blocked"; }
             catch (Exception x) { done += ", BLOCK FAILED: " + (x.InnerException ?? x).Message; }
         }
+        const long MaxAutoQuarantineBytes = 512L * 1024 * 1024;
+        long fileSize = 0;
+        try { if (!string.IsNullOrEmpty(e.ProgramPath) && File.Exists(e.ProgramPath)) fileSize = new FileInfo(e.ProgramPath).Length; } catch { }
+        if (!self && fileSize > 50L * 1024 * 1024) {
+            Log("Info", e.ProgramPath, What(e) + ": " + done + ". Checking file and locking it in Quarantine...");
+        }
         ThreadPool.QueueUserWorkItem(_ => Try("Stop details", () => {
-            LogRow row = Describe(e, pi);
-            if (!self && !system && Logic.CanQuarantine(e.ProgramPath, Win.CheckSignature(e.ProgramPath), F, Win.Me, true)) {
-                Thread.Sleep(200); // Windows needs a moment to let go of the file
-                try { Win.QuarantineFile(e.ProgramPath, QuarantineDir, "Stop mode: touched " + Path.GetFileName(e.File)); done += ", quarantined"; }
-                catch (Exception x) { done += ", not quarantined (" + x.Message + ")"; }
+            SigInfo sig = Win.CheckSignature(e.ProgramPath);
+            var row = new LogRow {
+                Time = DateTime.Now, Program = e.ProgramPath, File = e.File, Access = e.AccessText, User = e.UserName, Pid = e.Pid,
+                CommandLine = pi.CommandLine, ParentPath = pi.ParentPath,
+                Publisher = sig.Status == SigStatus.Unsigned ? "Unsigned" : sig.Status + (string.IsNullOrEmpty(sig.Publisher) ? "" : ": " + sig.Publisher)
+            };
+            if (!self && !system && Logic.CanQuarantine(e.ProgramPath, sig, F, Win.Me, true)) {
+                if (fileSize > MaxAutoQuarantineBytes) {
+                    done += ", too large to auto-quarantine (>512 MB)";
+                } else {
+                    Thread.Sleep(200); // Windows needs a moment to let go of the file
+                    try {
+                        QuarantineItem q = Win.QuarantineFile(e.ProgramPath, QuarantineDir, "Stop mode: touched " + Path.GetFileName(e.File));
+                        row.Sha256 = q.Sha256;
+                        done += ", quarantined";
+                    } catch (Exception x) { done += ", not quarantined (" + x.Message + ")"; }
+                }
             }
+            if (string.IsNullOrEmpty(row.Sha256) && fileSize <= MaxAutoQuarantineBytes) row.Sha256 = Win.Sha256(e.ProgramPath);
             row.Kind = self ? "Passed" : "Stopped";
             row.Text = self ? "Test passed. DecoyGuard caught and stopped the test program." : What(e) + ": " + done + ".";
             EmitLog(row);
@@ -1019,14 +1038,14 @@ public class Engine {
             foreach (BrowserWatch b in bwSnap) Try("Remove browser audit", () => Win.WatchFile(b.Path, true, false));
             Try("Restore audit policy", () => Win.RestoreAudit(auditFile));
             Save();
-            Log("Info", "", "Decoy guard turned off. Audit rules removed and Security log auditing restored.");
+            Log("Info", "", "Decoy guard turned off. Stopped watching decoy and browser files.");
         }
     }
 
     public void SetStopMode(bool on) {
         StopMode = on;
         Save();
-        Log("Info", "", on ? "Rapid response enabled: untrusted programs touching watched files will be frozen, killed, and blocked." : "Alert only. Nothing will be killed.");
+        Log("Info", "", on ? "Stop intruders turned on: untrusted apps touching watched files will be closed, blocked, and quarantined." : "Alert only. Nothing will be killed.");
     }
 
     public void SetKeepOn(bool on) {

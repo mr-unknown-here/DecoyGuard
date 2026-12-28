@@ -40,14 +40,14 @@ public static partial class Logic {
     public static bool ShowService(string exe, string command, Folders f) {
         if (string.IsNullOrEmpty(exe)) return false;
         bool windowsOwned = Under(exe, f.Windows) && !WritableWindowsSubfolders.Any(r => Under(exe, f.Windows + "\\" + r));
-        return !windowsOwned || IsSuspiciousCommand(command);
+        return !windowsOwned || IsScriptHost(exe) || IsSuspiciousCommand(command);
     }
     public static string DeepKey(StartupItem i) {
         return (i.Key + "|" + i.Command).Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
     }
     // Updates change commands. A known entry that now points to a signed program is not news, unless it runs a script or attack command.
     public static bool IsNewStartup(StartupItem i, ICollection<string> known, Func<string, bool> signed) {
-        if (known.Contains(DeepKey(i))) return false;
+        if (known.Contains(DeepKey(i), StringComparer.OrdinalIgnoreCase)) return false;
         string prefix = (i.Key + "|").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
         bool seenBefore = known.Any(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
         return !(seenBefore && !IsSuspiciousCommand(i.Command) && !IsScriptHost(i.TargetPath) && signed(i.TargetPath));
@@ -82,10 +82,21 @@ public static partial class Logic {
     }
 
     // Counter names look like pid_1234_luid_0x0_0x1_phys_0_eng_3_engtype_3D.
+    // Ignore video playback/encoding and copy engines so watching YouTube or movies never alerts as a miner.
     public static bool ParseGpuName(string name, out int pid) {
         pid = 0;
-        string[] a = (name ?? "").Split('_');
-        return a.Length > 2 && a[0] == "pid" && int.TryParse(a[1], out pid);
+        if (string.IsNullOrEmpty(name)) return false;
+        string[] a = name.Split('_');
+        if (a.Length <= 2 || a[0] != "pid" || !int.TryParse(a[1], out pid)) return false;
+        int idx = name.IndexOf("_engtype_", StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0) {
+            string eng = name.Substring(idx + 9);
+            if (eng.StartsWith("Video", StringComparison.OrdinalIgnoreCase)
+                || eng.StartsWith("Copy", StringComparison.OrdinalIgnoreCase)
+                || eng.StartsWith("Security", StringComparison.OrdinalIgnoreCase)
+                || eng.StartsWith("Overlay", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return true;
     }
 
     // Share of the whole CPU per program between two snapshots. Copies of one program are added together.

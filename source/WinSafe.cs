@@ -236,9 +236,13 @@ public static partial class Win {
             if (!DuplicateTokenEx(token, 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100, IntPtr.Zero, 2, 1, out copy)) throw new Win32Exception();
             var si = new StartupInfo { Size = Marshal.SizeOf(typeof(StartupInfo)) };
             ProcessInfo pi;
-            if (!CreateProcessWithTokenW(copy, 0, exe, new StringBuilder("\"" + exe + "\" " + args), 0, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi)) {
+            string workDir = Path.GetDirectoryName(exe);
+            if (string.IsNullOrEmpty(workDir)) workDir = null;
+            if (!CreateProcessWithTokenW(copy, 0, exe, new StringBuilder("\"" + exe + "\" " + args), 0, IntPtr.Zero, workDir, ref si, out pi)) {
                 int err = Marshal.GetLastWin32Error();
-                throw new Exception(err == 740 ? "This app needs administrator rights. Open it yourself so Windows can ask you." : new Win32Exception(err).Message);
+                if (err == 740) throw new Exception("This app needs administrator rights. Open it yourself so Windows can ask you.");
+                if (err == 1058) throw new Exception("Windows Secondary Logon service is turned off, so DecoyGuard cannot launch this app safely without admin rights. Open it yourself instead.");
+                throw new Exception(new Win32Exception(err).Message);
             }
             CloseHandle(pi.Thread);
             CloseHandle(pi.Process);
@@ -309,7 +313,7 @@ public static partial class Win {
             try { found = Query(@"root\subscription", "SELECT * FROM " + c[0]); } catch { continue; }
             foreach (ManagementBaseObject o in found) {
                 string cmd = o[c[1]] as string ?? "", exe = c[0][0] == 'C' ? Logic.ProgramFromCommand(cmd) : "";
-                l.Add(new StartupItem { Name = o["Name"] + " (modified)", Command = cmd, Path = exe, TargetPath = exe, Where = "Hidden WMI event", Kind = "WMI", Hive = "WMI", ValueName = c[0] + ":" + o["Name"], CanToggle = false });
+                l.Add(new StartupItem { Name = Convert.ToString(o["Name"]), Command = cmd, Path = exe, TargetPath = exe, Where = "Hidden WMI event", Kind = "WMI", Hive = "WMI", ValueName = c[0] + ":" + o["Name"], CanToggle = false });
             }
         }
     }
