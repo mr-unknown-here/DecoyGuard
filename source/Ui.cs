@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.3.0.0")]
-[assembly: AssemblyFileVersion("3.3.0.0")]
+[assembly: AssemblyVersion("3.4.0.0")]
+[assembly: AssemblyFileVersion("3.4.0.0")]
 
 namespace DecoyGuard {
 static class T {
@@ -620,6 +620,7 @@ class Main : Form {
         pages["Home"] = BuildHome();
         pages["Decoys & Rules"] = BuildRules();
         pages["Network"] = BuildNetwork();
+        pages["CPU and GPU"] = BuildUse();
         pages["Startup apps"] = BuildStartup();
         pages["Security Audit"] = BuildAudit();
         pages["Scan"] = BuildScan();
@@ -679,7 +680,7 @@ class Main : Form {
         tray.ContextMenuStrip.Items.Add("Exit", null, (s, a) => ExitApp());
         UpdateTrayIcon(T.Muted, true, "DecoyGuard - checking...");
 
-        netTimer.Tick += (s, a) => { if (Visible && page == "Network") LoadNet(); };
+        netTimer.Tick += (s, a) => { if (Visible && page == "Network") LoadNet(); if (Visible && page == "CPU and GPU") LoadUse(); };
         netTimer.Start();
 
         logFlushTimer.Tick += (s, a) => {
@@ -799,6 +800,7 @@ class Main : Form {
         Say("", T.Muted);
         if (name == "Decoys & Rules") LoadRules();
         if (name == "Network") LoadNet();
+        if (name == "CPU and GPU") LoadUse();
         if (name == "Startup apps") LoadStartup();
         if (name == "Security Audit") LoadAudit();
         if (name == "Scan") LoadThreats();
@@ -876,11 +878,11 @@ class Main : Form {
         sAuto = new SwitchRow("Start with Windows", "Runs quietly in the notification area when you sign in", on => {
             if (on || Ask("Stop starting with Windows?\n\nDecoyGuard will not run until you launch it manually.")) Work("Changing startup...", () => en.SetAutoStart(on));
         });
-        sUpdates = new SwitchRow("Check for updates on GitHub", "Checks github.com/mr-unknown-here/DecoyGuard over HTTPS and verifies SHA-256 before updating", on => {
+        sUpdates = new SwitchRow("Check for updates on GitHub", "Checks github.com/mr-unknown-here/DecoyGuard over HTTPS. Only releases signed with the release key can be installed", on => {
             en.SetAutoCheckUpdates(on);
             ShowState();
         });
-        sThreatWatch = new SwitchRow("Miner & hacker watch", "Alerts on crypto miners, remote-control tools, reverse tunnels, RDP changes, and attack shells (low CPU)", on => {
+        sThreatWatch = new SwitchRow("Miner & hacker watch", "Alerts on CPU and GPU miners, remote-control tools, reverse tunnels, RDP changes, and attack shells", on => {
             en.SetThreatWatch(on);
             ShowState();
         });
@@ -938,9 +940,11 @@ class Main : Form {
         if (updating) return;
         ReleaseInfo rel = en.AvailableUpdate;
         if (rel == null || !rel.IsNewer) { CheckUpdatesClick(); return; }
-        string hashNote = string.IsNullOrEmpty(rel.ExpectedSha256)
-            ? "Note: No SHA-256 checksum was listed in the release notes; the download will still be verified against GitHub HTTPS and version checks."
-            : "SHA-256 will be verified automatically:\n" + rel.ExpectedSha256;
+        if (!Win.CanInstallUpdate(rel)) {
+            if (Ask("DecoyGuard " + rel.Tag + " is out, but it is not signed with the DecoyGuard release key. It will not be installed automatically, because a stolen GitHub account could have published it.\n\nOpen the release page to look at it yourself?", "Open page", "Cancel")) Win.OpenUrlSafe(Win.ReleasePage);
+            return;
+        }
+        string hashNote = "The release signature and SHA-256 will be checked first:\n" + rel.ExpectedSha256;
         if (!Ask("Update DecoyGuard from v" + Win.VersionOf(Win.Me) + " to " + rel.Tag + "?\n\n" + hashNote + "\n\nDecoyGuard will restart automatically once complete.", "Download & Update", "Cancel"))
             return;
 
@@ -1083,6 +1087,7 @@ class Main : Form {
     }
 
     // ---- Decoys & Rules ----
+    class TrustRow { public string Key = ""; public bool Full; }
     Panel BuildRules() {
         var p = Page("Decoys & Rules", "Manage decoy files, watched browser stores, trusted apps, and firewall blocks.");
         segDecoy = new Btn("Decoy files", () => { rulesTab = "decoys"; LoadRules(); });
@@ -1145,6 +1150,7 @@ class Main : Form {
         object pick = gRules.Picked;
         if (pick is DecoyStatus) return ((DecoyStatus)pick).Path;
         if (pick is BrowserWatch) return ((BrowserWatch)pick).Path;
+        if (pick is TrustRow) return ((TrustRow)pick).Key;
         return pick as string;
     }
 
@@ -1192,9 +1198,10 @@ class Main : Form {
             rulesNote.Text = list.Count + " credential store(s) discovered across Chromium (Chrome/Edge/Brave/Opera/Vivaldi) and Firefox.";
             gRules.Fill(list, b => new[] { b.Family.ToUpperInvariant(), b.Path }, b => b.Path, b => T.Text);
         } else if (rulesTab == "trusted") {
-            List<string> list = en.GetTrusted();
-            rulesNote.Text = list.Count + " trusted executable(s) allowed to access watched files.";
-            gRules.Fill(list, x => new[] { "Trusted", x }, x => x, x => T.Good);
+            var list = en.GetTrusted().Select(x => new TrustRow { Key = x, Full = true }).Concat(en.GetQuiet().Select(x => new TrustRow { Key = x })).ToList();
+            int full = list.Count(x => x.Full);
+            rulesNote.Text = full + " program(s) may open watched files, including browser passwords. " + (list.Count - full) + " only have alerts turned off.";
+            gRules.Fill(list, x => new[] { x.Full ? "Can open files" : "Alerts off", x.Key }, x => x.Full + x.Key, x => x.Full ? T.Warn : T.Text);
         } else {
             var list = new List<string>();
             Work("Reading firewall blocks...", () => { list = Win.Blocked(); }, () => {
@@ -1222,9 +1229,9 @@ class Main : Form {
             bool del = !d.IsCustom && Ask("Also delete this generated decoy file from disk?\n\n" + d.Path, "Delete file", "Keep file", true);
             Work("Removing decoy...", () => en.RemoveDecoy(d.Path, del), LoadRules);
         } else if (rulesTab == "trusted") {
-            string p = gRules.Picked as string;
+            var p = gRules.Picked as TrustRow;
             if (p == null) { Say("Select a trusted app first.", T.Warn); return; }
-            Work("Removing trust...", () => en.Untrust(p), LoadRules);
+            Work("Removing...", () => { if (p.Full) en.Untrust(p.Key); else en.Unquiet(p.Key); }, LoadRules);
         } else if (rulesTab == "blocked") {
             string p = gRules.Picked as string;
             if (p == null) { Say("Select a blocked app first.", T.Warn); return; }
@@ -1248,6 +1255,61 @@ class Main : Form {
             en.Quarantine(path, reason, pidToKill);
             Post(() => Say("Moved to Quarantine Vault.", T.Good));
         }, after);
+    }
+
+    // ---- CPU and GPU ----
+    class UseItem { public UseRow R; public string Check; public bool Odd; }
+    Grid gUse;
+    Label useNote;
+    bool useBusy;
+    readonly UsageMeter meter = new UsageMeter();
+
+    Panel BuildUse() {
+        var p = Page("CPU and GPU", "What is using this PC right now. Heavy use is normal while you edit, render or play.");
+        useNote = T.Lbl("Measuring...", 13, T.Muted);
+        useNote.Dock = DockStyle.Top;
+        useNote.Height = T.P(28);
+        gUse = new Grid("Program", 22, "Check", 28, "CPU", 9, "GPU", 9, "File", 50);
+        Func<UseItem> pick = () => { var u = gUse.Picked as UseItem; if (u == null) Say("Select a program first.", T.Warn); return u; };
+        var act = Bar(
+            new Btn("Close program", () => {
+                UseItem u = pick();
+                if (u == null) return;
+                if (u.R.Path == "" || Logic.IsCritical(u.R.Path, en.F) || Logic.Same(u.R.Path, Win.Me)) { Say("Windows needs this program, so it cannot be closed here.", T.Warn); return; }
+                if (Ask("Close this program? Unsaved work in it is lost.\n\n" + u.R.Path, "Close program", "Cancel", true)) Work("Closing...", () => en.KillProgram(u.R.Pid, u.R.Path), LoadUse);
+            }),
+            new Btn("Stop alerts", () => { UseItem u = pick(); if (u != null && Ask("Stop miner alerts for this program?\n\n" + u.R.Key + "\n\nIt still cannot open your watched files.")) Work("Saving...", () => en.Quiet(u.R.Key)); }),
+            new Btn("Show file", () => { UseItem u = pick(); if (u != null) ShowFile(u.R.Path); }));
+        act.Dock = DockStyle.Bottom;
+        act.Padding = new Padding(0, T.P(10), 0, 0);
+        act.Height = T.P(54);
+        Stack(p, useNote, act, gUse);
+        return p;
+    }
+
+    void LoadUse() {
+        if (useBusy) return;
+        useBusy = true;
+        Task.Run(() => {
+            List<UseItem> items = null;
+            string err = null;
+            try {
+                List<UseRow> rows = meter.Sample(true);
+                if (rows != null) items = rows.Where(r => r.Cpu >= .5 || r.Gpu >= .5).OrderByDescending(r => Math.Max(r.Cpu, r.Gpu)).Take(40).Select(r => {
+                    bool odd;
+                    string c = Logic.Describe(r.Path, Win.CheckSignature(r.Path), en.F, out odd);
+                    if (Logic.IsKnownMinerName(r.Name)) { c = "Known miner"; odd = true; }
+                    return new UseItem { R = r, Check = c, Odd = odd };
+                }).ToList();
+            } catch (Exception x) { err = x.Message; }
+            Post(() => {
+                useBusy = false;
+                if (err != null) { Say(err, T.Bad); return; }
+                if (items == null) return;
+                useNote.Text = meter.GpuError != null ? "GPU use could not be read on this PC. Showing the CPU only." : "Updates every 4 seconds. To test for a miner, close your editing apps and games first.";
+                gUse.Fill(items, x => new[] { x.R.Name, x.Check, x.R.Cpu.ToString("0") + "%", x.R.Gpu.ToString("0") + "%", x.R.Path }, x => x.R.Key, x => x.Odd ? T.Warn : T.Text);
+            });
+        });
     }
 
     // ---- Network ----
@@ -1494,14 +1556,17 @@ class Main : Form {
         bStartToggle.Text = r.I.Enabled ? "Disable startup" : "Enable startup";
         bStartToggle.Width = TextRenderer.MeasureText(bStartToggle.Text, bStartToggle.Font).Width + T.P(26);
         bStartStop.Enabled = r.I.Running;
-        bStartRun.Enabled = (r.I.Kind != "Winlogon");
+        bStartRun.Enabled = r.I.Kind != "Winlogon" && r.I.Kind != "Service" && r.I.Kind != "WMI";
     }
 
     void ToggleSelectedStartup() {
         var r = gStart.Picked as StartRow;
         if (r == null) { Say("Select an item first.", T.Warn); return; }
-        if (!r.I.CanToggle) { Say("This entry is managed by Windows policy and cannot be toggled here.", T.Warn); return; }
+        if (!r.I.CanToggle) { Say("This entry is part of Windows or your protection, so it cannot be changed here.", T.Warn); return; }
         bool target = !r.I.Enabled;
+        string warn = r.I.Kind == "Service" ? "This is a background service. Its app, driver or device may stop working until you enable it again." : r.I.Kind == "ScheduledTask" ? "Many apps use tasks for security updates." : "";
+        if (!target && warn != "" && !Ask("Stop this from starting by itself?\n\n" + r.I.Name + "\n" + r.I.Command + "\n\n" + warn, "Disable", "Cancel", true)) return;
+        if (target && r.Odd && !Ask("This one is marked to check. Let it start by itself again?\n\n" + r.I.Name + "\n" + r.I.Command, "Enable", "Cancel", true)) return;
         Work((target ? "Enabling '" : "Disabling '") + r.I.Name + "'...", () => en.SetStartupEnabled(r.I, target), LoadStartup);
     }
 
@@ -1656,7 +1721,7 @@ class Main : Form {
             var th = gAudit.Picked as LiveThreat;
             bool hasProc = (th != null && th.Pid > 4 && !string.IsNullOrEmpty(th.Path));
             bAuditTrust.Enabled = hasProc;
-            bAuditTrust.Text = "Trust app";
+            bAuditTrust.Text = "Stop alerts";
             bAuditTrust.BackColor = T.Good;
             bAuditTrust.ForeColor = T.Side;
             bAuditTrust.Width = TextRenderer.MeasureText(bAuditTrust.Text, bAuditTrust.Font).Width + T.P(26);
@@ -1669,8 +1734,9 @@ class Main : Form {
         if (auditTab == "threats") {
             var th = gAudit.Picked as LiveThreat;
             if (th == null || string.IsNullOrEmpty(th.Path)) { Say("Select a running process first.", T.Warn); return; }
-            if (Ask("Trust this program so Miner & hacker watch stops alerting on it?\n\n" + th.Path))
-                Work("Saving...", () => en.Trust(th.Path), LoadAudit);
+            bool shell = th.Category == "Shell";
+            if (Ask(shell ? "Stop alerts for this exact command?\n\n" + th.CommandLine : "Stop miner and remote-tool alerts for this program?\n\n" + th.Path + "\n\nIt still cannot open your watched files."))
+                Work("Saving...", () => en.Quiet(shell ? Logic.ShellQuietKey(th.CommandLine) : th.Path), LoadAudit);
             return;
         }
         var ext = gAudit.Picked as BrowserExtension;
@@ -1772,7 +1838,7 @@ class Main : Form {
             var list = new List<LiveThreat>();
             Work("Checking miners, remote tools, and shells...", () => {
                 var dns = Win.GetLocalDnsMap();
-                var trust = en.GetTrusted();
+                var trust = en.GetAlertsOff();
                 list = Win.ScanLiveThreats(dns, trust);
                 var seenKeys = new HashSet<string>(list.Select(x => x.Key), StringComparer.OrdinalIgnoreCase);
                 foreach (LiveThreat hc in en.GetActiveHighCpuSuspects()) {
@@ -1785,7 +1851,7 @@ class Main : Form {
                     auditNote.Text = "No crypto miners, remote-control tools, or suspicious shells found right now.";
                     auditNote.ForeColor = T.Good;
                 } else {
-                    auditNote.Text = list.Count + " item(s) found (" + hi + " high). Click Trust app for legit tools like AnyDesk or Parsec.";
+                    auditNote.Text = list.Count + " item(s) found (" + hi + " high). Click Stop alerts for legit tools like AnyDesk or Parsec.";
                     auditNote.ForeColor = hi > 0 ? T.Bad : T.Warn;
                 }
                 gAudit.Fill(list,
@@ -2094,7 +2160,7 @@ class Main : Form {
             else if (r != null && !string.IsNullOrEmpty(r.Program)) OpenVirusTotal(r.Program);
         });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Trust program", null, (s, e) => { string x = prog(); if (x != null && Ask("Always allow this program to access watched files?\n\n" + x)) Work("Saving...", () => en.Trust(x)); });
+        menu.Items.Add("Trust program / stop alerts", null, (s, e) => TrustPicked());
         menu.Items.Add("Unblock program", null, (s, e) => { string x = prog(); if (x != null) Work("Unblocking...", () => en.Unblock(x)); });
         menu.Items.Add("Quarantine file", null, (s, e) => { string x = prog(); if (x != null) ConfirmQuarantine(x, "Quarantined from Activity tab", 0); });
         gLog.ContextMenuStrip = menu;
@@ -2102,7 +2168,7 @@ class Main : Form {
         Stack(p, Bar(
             new Btn("Run safe test", () => Work("Starting self-test...", en.Test)),
             new Btn("Details", InspectLog),
-            new Btn("Trust", () => { string x = prog(); if (x != null && Ask("Always allow this program to access watched files?\n\n" + x)) Work("Saving...", () => en.Trust(x)); }),
+            new Btn("Trust", TrustPicked),
             new Btn("Unblock", () => { string x = prog(); if (x != null) Work("Unblocking...", () => en.Unblock(x)); }),
             new Btn("View log", () => DarkDialog.ShowLogViewer(this, en.LogFile)),
             new Btn("Uninstall", () => Process.Start(Assembly.GetExecutingAssembly().Location, "--uninstall")),
@@ -2110,6 +2176,17 @@ class Main : Form {
             logSearch
         ), gLog);
         return p;
+    }
+
+    // Only a watched-file alert may lead to access. Every other alert is just switched off.
+    void TrustPicked() {
+        var r = gLog.Picked as LogRow;
+        if (r == null || string.IsNullOrEmpty(r.Program)) { Say("Select a row that shows a program first.", T.Warn); return; }
+        if (r.File != "") {
+            if (Ask("Let this program open your decoys and BROWSER PASSWORD files from now on?\n\n" + r.Program + "\n\nOnly do this for backup or sync apps you know.", "Allow access", "Cancel", true)) Work("Saving...", () => en.Trust(r.Program));
+        } else if (r.CommandLine != "") {
+            if (Ask("Stop alerts for this exact command?\n\n" + r.CommandLine)) Work("Saving...", () => en.Quiet(Logic.ShellQuietKey(r.CommandLine)));
+        } else if (Ask("Stop miner and remote-tool alerts for this program?\n\n" + r.Program + "\n\nIt still cannot open your watched files.")) Work("Saving...", () => en.Quiet(r.Program));
     }
 
     void InspectLog() {
@@ -2220,8 +2297,9 @@ static class Program {
     }
 
     static void Uninstall() {
+        int held = Win.ListQuarantine(Path.Combine(Win.Folders().ProgramData, @"DecoyGuard\Quarantine")).Count;
         if (!DarkDialog.Ask(null, "Uninstall DecoyGuard",
-            "Uninstall DecoyGuard?\n\nThis removes generated decoy files, deletes DecoyGuard firewall rules, restores Windows auditing settings, and deletes settings and logs.\n\nWindows Firewall and Microsoft Defender stay enabled.",
+            "Uninstall DecoyGuard?\n\n" + (held > 0 ? held + " quarantined file(s) will be deleted forever. Restore any you need first, in Decoys & Rules > Quarantine.\n\n" : "") + "This removes generated decoy files, deletes DecoyGuard firewall rules, restores Windows auditing settings, and deletes settings and logs.\n\nWindows Firewall and Microsoft Defender stay enabled.",
             "Uninstall", "Cancel", true)) return;
 
         Win.CloseOthers();
@@ -2250,7 +2328,7 @@ static class Program {
             return;
         }
         if (a.Length == 2 && a[0] == "--after-update") {
-            try { Win.CleanupOldUpdateFiles(Win.PrepareStateDir(), a[1]); } catch { }
+            try { Win.CleanupOldUpdateFiles(Win.PrepareStateDir(), null); } catch { }
         }
 
         Application.EnableVisualStyles();

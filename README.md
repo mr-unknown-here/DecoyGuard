@@ -1,4 +1,4 @@
-# DecoyGuard (v3.3)
+# DecoyGuard (v3.4)
 
 [![Build, Test & Release](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml)
 
@@ -22,18 +22,18 @@ Unlike traditional antivirus suites that hook every file open in Windows Explore
 
 It is important to be clear about what a user-mode security tool can and cannot do:
 
-- **Detection & rapid response, NOT kernel-level pre-blocking:** DecoyGuard relies on Windows NTFS SACLs and Security Event Log `4663` (`EventLogWatcher`). Event `4663` fires *after* Windows grants the file handle. In **Stop intruders (rapid response)** mode, DecoyGuard freezes (`NtSuspendProcess`), kills the process tree, and applies inbound/outbound firewall blocks immediately upon receiving the event — however, a fast infostealer may read bytes before termination.
+- **Detection & rapid response, NOT kernel-level pre-blocking:** DecoyGuard relies on Windows NTFS SACLs and Security Event Log `4663` (`EventLogWatcher`). Event `4663` fires *after* Windows grants the file handle. In **Stop intruders (rapid response)** mode, DecoyGuard freezes (`NtSuspendProcess`), kills the process tree, and applies inbound/outbound firewall blocks before anything slow (signature, hash) runs — however, a fast infostealer may read bytes before termination.
 - **No external dependencies, not a replacement for AV:** Keep Microsoft Defender (or another reputable AV/EDR) enabled. DecoyGuard complements AV by watching high-value local targets and giving you direct visibility into persistence, sockets, signatures, and Defender scans.
 - **Code signing:** Locally compiled builds are unsigned. Windows SmartScreen or third-party AV tools may warn on unsigned executables that monitor the Security Event Log or modify firewall rules. For public distribution, sign binaries with a trusted code-signing certificate (e.g., Microsoft Azure Trusted Signing).
 
-## Key Features (v3.3)
+## Key Features (v3.4)
 
 - **Hardened decoy & browser monitoring**
   - Plants 4 hidden decoy files across **Documents, Desktop, Downloads, and Pictures** (via `SHGetKnownFolderPath`).
   - Watches **Chromium** (`Chrome`, `Edge`, `Brave`, `Opera`, `Opera GX`, `Vivaldi`: `Local State`, `Login Data`, `Login Data For Account`, `Web Data`, `Cookies`) and **Firefox** (`logins.json`, `key4.db`, `cookies.sqlite`) across interactive user profiles.
   - Verifies **Authenticode + cached CRL revocation + Windows catalog (`.cat`) signatures** and matches browser executable paths + publishers per browser family (preventing unsigned `%LocalAppData%` spoofing and cross-browser reads).
   - Recognizes validly signed **OneDrive / Dropbox / Google Drive** for *read-only* decoy sync so Stop mode does not kill your cloud backup (while still stopping writes/deletes).
-  - **Self-healing drift detection** every 30s checks `auditpol`, decoy existence, SACLs, and newly created browser profiles.
+  - **Self-healing drift detection** every 5 minutes checks `auditpol`, decoy existence, SACLs, and newly created browser profiles.
   - **Clean teardown** removes SACLs and restores `auditpol` when Decoy Guard is switched off.
 - **Security & reliability hardening**
   - `C:\ProgramData\DecoyGuard` ACL restricted to `Administrators` and `SYSTEM` only (standard-user malware cannot read your decoy map or trusted list).
@@ -47,10 +47,12 @@ It is important to be clear about what a user-mode security tool can and cannot 
 - **Authentic dark UI & management**
   - **Decoys & Rules** tab: manage decoy files (add/remove/repair), view watched browser stores, manage trusted apps, unblock firewall-blocked executables, and manage the **Quarantine Vault** (neutralized `.dgq` files with 1-click **Restore** or **Delete forever**; Stop mode safely auto-quarantines unsigned intruders outside `Windows`/`Program Files`).
   - **Security Audit** tab (on-demand): Scans **Chrome, Edge, Brave, Vivaldi, Opera, and Opera GX extensions** (recognizes Opera GX Mods & built-ins, supports **Mark as known**, flags sideloaded/unverified installs and risky permissions), inspects **Defender exclusions**, audits the **Windows `hosts` file**, and checks **Miners & Remote** (live crypto-miner, remote-access tool, reverse tunnel, RDP, and suspicious shell scanner with Stop / Block / Trust actions).
-  - **Miner & hacker watch** (Home toggle, low CPU): Alerts on known miners, unsigned processes holding high CPU (40%+ for 3+ min), mining pool ports/domains, remote-control tools (AnyDesk, TeamViewer, RustDesk, VNC, ngrok, etc.), RDP turning on, and hidden attack/ransomware-prep shells.
+  - **Miner & hacker watch** (Home toggle, low CPU): Alerts on known miners, unsigned processes holding high CPU (40%+ for 3+ min), mining pool ports/domains, remote-control tools (AnyDesk, TeamViewer, RustDesk, VNC, ngrok, etc.), RDP turning on, and hidden attack/ransomware-prep shells. While you are away, it also reports any program (signed or not) that keeps the CPU above 20% or the GPU above 40% for about 10 minutes.
+  - **Alerts off is not trust:** turning off an alert never lets a program open your decoys or browser password files. Those are two separate lists.
+  - **CPU and GPU** tab: what is using the PC right now.
   - **Network** tab: TCP outbound (`Connected` & `Connecting`) with **local Windows DNS domain names**, TCP/UDP listening ports, and a bounded **Recent history** view of short-lived connections (max 200), plus search filter, sortable columns, details inspector, SHA-256 copy, VirusTotal hash lookup.
-  - **Startup apps** tab: Discovers **Registry `Run`/`RunOnce`** (64-bit, 32-bit, and signed-in `HKU\<SID>`), **Startup folders** (with `.lnk` target resolution), **Microsoft Store / MSIX startup tasks** (`AppModel\SystemAppData`), **Winlogon `Userinit`/`Shell`**, and **both enabled & disabled Scheduled Tasks**. Reads Task Manager's **`StartupApproved`** state, shows live **Running** status, and lets you **Enable/Disable at startup**, **Stop running**, and **Start now** directly in-app.
-  - **In-app GitHub Auto-Updater**: Checks `github.com/mr-unknown-here/DecoyGuard/releases/latest` over TLS 1.2 every 6 hours (or manually from the sidebar), restricts download URLs to `github.com` / `*.githubusercontent.com`, verifies the release's **SHA-256 checksum** and binary version, safely swaps the running executable, and restarts cleanly.
+  - **Startup apps** tab: Discovers **Registry `Run`/`RunOnce`** (64-bit, 32-bit, and signed-in `HKU\<SID>`), **Startup folders** (with `.lnk` target resolution), **Microsoft Store / MSIX startup tasks** (`AppModel\SystemAppData`), **Winlogon `Userinit`/`Shell`**, and **both enabled & disabled Scheduled Tasks**. Reads Task Manager's **`StartupApproved`** state, shows live **Running** status, and lets you **Enable/Disable at startup**, **Stop running**, and **Start now** directly in-app. Also lists **services** (including DLLs hidden behind `svchost`), **hidden tasks** and **WMI event commands**, and alerts within 15 minutes when a new one appears. Apps started from here never get administrator rights.
+  - **Signed updates only**: checks GitHub every 6 hours (or manually). It installs a release only if the SHA-256 matches **and** the file is signed with the offline release key in `source/UpdateKey.cs`. Until that key exists, it just opens the release page.
   - **Scan** tab: Defender `MpCmdRun.exe` quick/full/folder/update/offline scans with live output & cancellation, plus a **Check a file** button (with drag-and-drop) combining signature check, Defender scan, SHA-256, and **optional VirusTotal API key** live scoring (hash-only — never uploads private files).
   - **Activity** tab: searchable/filterable log with forensic details (PID, parent process, command line, user, access mask, signature, SHA-256) and built-in dark log viewer.
   - Dynamic color-coded tray shield icon and Per-Monitor v2 DPI awareness.
@@ -63,9 +65,15 @@ DecoyGuard compiles using Windows' built-in **.NET Framework 4.x `csc.exe`** (C#
 - **Build and launch:** `Build DecoyGuard.bat`
 - **Run unit & read-only API tests:** `Run Tests.bat`
 
+## Releasing an update
+
+1. Once only: run `Sign Release.ps1`, commit `source/UpdateKey.cs`, and save a backup of the key offline with `-Backup`. **Never put the private key on GitHub.**
+2. Push a `v*` tag. GitHub builds it, runs every test, and creates the release.
+3. Download `DecoyGuard.exe` from that release, check it, run `Sign Release.ps1 -File DecoyGuard.exe`, and add `DecoyGuard.exe.sig` to the release.
+
 ## Roadmap
 
 - Split into a background `LocalSystem` **Windows Service** + non-elevated UI communicating over an ACL-protected Named Pipe.
 - Add **ETW** (`Microsoft-Windows-Kernel-Network` / `Kernel-Process`) to catch short-lived C2 connections and process spawns.
 - Optional **Canarytokens** integration for exfiltration detection.
-- Code signing + WiX/MSI installer + GitHub Actions CI.
+- Code signing + WiX/MSI installer.

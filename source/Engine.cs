@@ -64,7 +64,12 @@ public class Engine {
     DateTime lastUpdateCheck = DateTime.MinValue;
     string lastNotifiedUpdateTag = "";
     const long MaxLogBytes = 5 * 1024 * 1024;
-    const int CurrentSchema = 3;
+    const int CurrentSchema = 4;
+    public int MinerTickMs = 30000;
+    public const int AwaySeconds = 300;
+    bool reviewTrust, deepBaseline;
+    List<string> quiet = new List<string>();      // alerts off only; never access to watched files
+    List<string> knownDeep = new List<string>();  // tasks, services, hidden events
 
     // Saved settings (guarded by gate)
     List<string> decoys = new List<string>();
@@ -206,11 +211,16 @@ public class Engine {
             decoys = list("decoys");
             customDecoys = list("customDecoys");
             trusted = list("trusted");
-            knownPorts = schema < CurrentSchema ? new List<string>() : list("ports");
+            knownPorts = schema < 3 ? new List<string>() : list("ports");
             knownStartup = list("startup");
             knownExclusions = list("exclusions");
             knownExtensions = list("knownExtensions");
             cutAdapters = list("cut");
+            quiet = list("quiet");
+            knownDeep = list("startupDeep");
+            deepBaseline = s("deepBaseline") == "1";
+            // Before 3.4, "Trust app" on a miner or remote-tool alert also gave access to password files.
+            reviewTrust = schema < 4 && trusted.Count > 0;
 
             GuardOn = s("guard") == "1";
             StopMode = s("stop") == "1";
@@ -242,6 +252,9 @@ public class Engine {
                 "decoys=" + l(decoys),
                 "customDecoys=" + l(customDecoys),
                 "trusted=" + l(trusted),
+                "quiet=" + l(quiet),
+                "startupDeep=" + l(knownDeep),
+                "deepBaseline=" + b(deepBaseline),
                 "ports=" + l(knownPorts),
                 "startup=" + l(knownStartup),
                 "exclusions=" + l(knownExclusions),
@@ -298,6 +311,12 @@ public class Engine {
     public void Start() {
         loop = new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
         loop.Start();
+        new Thread(MinerLoop) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+        if (reviewTrust) {
+            reviewTrust = false;
+            Save();
+            Log("Alert", "", "Please review Decoys & Rules > Trusted apps. In older versions, trusting an app to stop an alert also let it open your browser password files. Remove any you do not need.");
+        }
     }
 
     public void Stop() {
@@ -323,15 +342,59 @@ public class Engine {
         for (int tick = 0; !quit; tick++) {
             bool medium = tick % 6 == 0;   // every 60s
             bool slow = tick % 30 == 0;    // every 5 min
-            try { Check(medium, slow); Ready = true; }
+            try { Check(medium, slow, tick % 90 == 0); Ready = true; }
             catch (Exception x) { if (medium) Log("Error", "", "Protection check: " + (x.InnerException ?? x).Message); }
             Notify();
             for (int i = 0; i < 50 && !quit; i++) Thread.Sleep(200); // 10s fast interval (low CPU)
         }
     }
 
+    // Heavy use while nobody is at the PC. Signed programs count too, because miners can hide behind real ones.
+    void MinerLoop() {
+        var meter = new UsageMeter();
+        var busy = new BusyTracker();
+        var told = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        bool failed = false;
+        while (!quit) {
+            if (ThreatWatch) {
+                try {
+                    bool away = Win.IdleSeconds() >= AwaySeconds;
+                    List<UseRow> rows = away ? meter.Sample(true) : null;
+                    if (away && meter.GpuError != null && !failed) { failed = true; Log("Error", "", "GPU use cannot be read on this PC, so only the CPU is checked for miners: " + meter.GpuError); }
+                    if (rows == null) busy.Reset();
+                    else foreach (UseRow h in busy.Add(rows)) {
+                        DateTime t;
+                        if (IsQuiet(h.Key) || Logic.BusyExpected(h, Win.Publisher(h.Path), F) || (told.TryGetValue(h.Key, out t) && (DateTime.Now - t).TotalHours < 6)) continue;
+                        told[h.Key] = DateTime.Now;
+                        Log("Alert", h.Key, "Busy for 10 minutes while you were away (CPU " + h.Cpu.ToString("0") + "%, GPU " + h.Gpu.ToString("0") + "%). Normal for a render, game or AI job you left running. If you do not know it, it could be a miner.");
+                    }
+                } catch (Exception x) { if (!failed) { failed = true; Log("Error", "", "Miner check: " + x.Message); } }
+            } else busy.Reset();
+            for (int i = 0; i < MinerTickMs && !quit; i += 200) Thread.Sleep(Math.Min(200, MinerTickMs));
+        }
+    }
+
+    // Tasks, services and hidden events: every 15 minutes, because reading them all is slower.
+    bool CheckDeepStartup() {
+        List<StartupItem> items = Win.StartupDeep();
+        bool changed = false;
+        foreach (StartupItem s in items) {
+            string key = Logic.DeepKey(s);
+            List<string> known;
+            lock (gate) { known = new List<string>(knownDeep); }
+            if (known.Contains(key)) continue;
+            // The first look only records what is there. Hidden events always alert.
+            bool tell = s.Kind == "WMI" || (deepBaseline && Logic.IsNewStartup(s, known, p => Win.CheckSignature(p).IsTrustedSig));
+            lock (gate) { knownDeep.Add(key); }
+            changed = true;
+            if (tell) Log("Alert", s.TargetPath, "'" + s.Name + "' can now start by itself (" + s.Where + "). Check it in Startup apps.");
+        }
+        if (!deepBaseline) { deepBaseline = true; changed = true; }
+        return changed;
+    }
+
     // Tiered low-overhead loop: fast=10s, medium=60s, slow=5min.
-    void Check(bool medium, bool slow) {
+    void Check(bool medium, bool slow, bool deep) {
         FirewallOn = Win.FirewallOn();
         FirewallKnown = true;
         if (!FirewallOn && !fwWasOff) Log("Alert", "", "Windows Firewall is off.");
@@ -413,8 +476,7 @@ public class Engine {
 
         // Fast-tier miner socket check (zero extra OS calls — piggybacks on sockets already fetched)
         if (ThreatWatch) {
-            List<string> trustSnap = GetTrusted();
-            var trustSet = new HashSet<string>(trustSnap, StringComparer.OrdinalIgnoreCase);
+            var trustSet = new HashSet<string>(GetAlertsOff(), StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < outside.Count; i++) {
                 NetRow r = outside[i];
                 if (!string.IsNullOrEmpty(r.Path) && trustSet.Contains(r.Path)) continue;
@@ -501,8 +563,7 @@ public class Engine {
 
             // Medium-tier Miner & Hacker Watch (runs once per minute — near-zero CPU)
             if (ThreatWatch) {
-                List<string> trustSnap = GetTrusted();
-                var trustSet = new HashSet<string>(trustSnap, StringComparer.OrdinalIgnoreCase);
+                var trustSet = new HashSet<string>(GetAlertsOff(), StringComparer.OrdinalIgnoreCase);
 
                 List<LiveThreat> cpuHits;
                 lock (gate) { cpuHits = Win.SampleHighCpuProcesses(cpuState, 40.0); }
@@ -545,11 +606,11 @@ public class Engine {
                 }
 
                 foreach (LiveThreat sh in Win.FindSuspiciousShells()) {
-                    if (!string.IsNullOrEmpty(sh.Path) && trustSet.Contains(sh.Path)) continue;
+                    if (trustSet.Contains(Logic.ShellQuietKey(sh.CommandLine))) continue; // one command, never all of PowerShell
                     string aKey = "shell|" + sh.Pid;
                     bool isNew;
                     lock (gate) { isNew = alertedThreats.Add(aKey); }
-                    if (isNew) Log("Alert", sh.Path, "Suspicious shell command: " + sh.Name + " — " + sh.CommandLine);
+                    if (isNew) EmitLog(new LogRow { Time = DateTime.Now, Kind = "Alert", Program = sh.Path, Pid = sh.Pid, CommandLine = sh.CommandLine, Text = "Suspicious shell command: " + sh.Name + " — " + sh.CommandLine });
                 }
 
                 bool rdpNow = Win.IsRdpEnabled();
@@ -575,6 +636,7 @@ public class Engine {
                 CheckAndRepairDrift();
             }
         }
+        if (deep && CheckDeepStartup()) changed = true;
 
         if (changed) Save();
     }
@@ -696,9 +758,7 @@ public class Engine {
     }
 
     static void WriteDecoyFile(string path, Random r) {
-        string parent = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent)) Directory.CreateDirectory(parent);
-        File.WriteAllText(path, DecoyContentForName(path, r), Encoding.UTF8);
+        Win.CreateUserFile(path, Encoding.UTF8.GetBytes(DecoyContentForName(path, r)));
     }
 
     void StartGuard() {
@@ -837,9 +897,23 @@ public class Engine {
         if (e != null) Handle(e);
     }
 
+    // One program can cause many events. True only for the first one in a short while.
+    bool FirstTime(FileAccessEvent e, Verdict v) {
+        lock (recent) {
+            if (recent.Count > 256) {
+                DateTime cutoff = DateTime.Now.AddMinutes(-5);
+                foreach (string k in recent.Where(kv => kv.Value < cutoff).Select(kv => kv.Key).ToList()) recent.Remove(k);
+            }
+            string key = e.Pid + "|" + e.ProgramPath + "|" + e.File + "|" + v;
+            DateTime t;
+            if (recent.TryGetValue(key, out t) && (DateTime.Now - t).TotalSeconds < (v == Verdict.Stop ? 5 : 60)) return false;
+            recent[key] = DateTime.Now;
+            return true;
+        }
+    }
+
     public void Handle(FileAccessEvent e) {
         if (e == null) return;
-        SigInfo sig = Win.CheckSignature(e.ProgramPath);
         List<string> decSnap, trustSnap;
         List<BrowserWatch> bwSnap;
         lock (gate) {
@@ -847,74 +921,85 @@ public class Engine {
             trustSnap = new List<string>(trusted);
             bwSnap = new List<BrowserWatch>(browserFiles);
         }
+        int own = Process.GetCurrentProcess().Id;
+        bool stop = StopMode;
+        Func<SigInfo, Verdict> decide = s => Logic.Decide(e, decSnap, bwSnap, trustSnap, s, stop, own, F);
 
-        Verdict v = Logic.Decide(e, decSnap, bwSnap, trustSnap, sig, StopMode, Process.GetCurrentProcess().Id, F);
-        if (v == Verdict.Ignore) return;
-
-        lock (recent) {
-            if (recent.Count > 256) {
-                DateTime cutoff = DateTime.Now.AddMinutes(-5);
-                var expired = recent.Where(kv => kv.Value < cutoff).Select(kv => kv.Key).ToList();
-                foreach (string k in expired) recent.Remove(k);
-            }
-            string key = e.Pid + "|" + e.ProgramPath + "|" + e.File + "|" + v;
-            DateTime t;
-            if (recent.TryGetValue(key, out t) && (DateTime.Now - t).TotalSeconds < (v == Verdict.Stop ? 5 : 60)) return;
-            recent[key] = DateTime.Now;
-        }
-
-        ProcInfo pi = Win.GetProcInfo(e.Pid);
-        string sha = Win.Sha256(e.ProgramPath);
-        string pubText = sig.Status == SigStatus.Unsigned ? "Unsigned" : (sig.Status.ToString() + (string.IsNullOrEmpty(sig.Publisher) ? "" : ": " + sig.Publisher));
-        string fileName = Path.GetFileName(e.File);
-        if (string.IsNullOrEmpty(fileName)) fileName = e.File;
-        string what = e.AccessText + " '" + fileName + "'";
-
-        var row = new LogRow {
-            Time = DateTime.Now,
-            Program = e.ProgramPath,
-            File = e.File,
-            Access = e.AccessText,
-            User = e.UserName,
-            CommandLine = pi.CommandLine,
-            ParentPath = pi.ParentPath,
-            Publisher = pubText,
-            Sha256 = sha,
-            Pid = e.Pid
-        };
-
-        if (v == Verdict.Alert) {
-            row.Kind = "Alert";
-            row.Text = what + ". Alert only — nothing was stopped.";
-            EmitLog(row);
+        // Checking a signature reads the whole file, and malware is often padded to hundreds of MB to make that slow.
+        // So decide without it whenever it cannot matter, and freeze before doing anything else.
+        Verdict v = decide(Logic.BestCaseSig);
+        if (v == Verdict.Stop) {
+            if (FirstTime(e, v)) StopIntruder(e, Win.Hold(e.Pid, e.ProgramPath));
             return;
         }
+        // It claims to be a browser or sync app. If it runs from a folder malware can write to, hold it while that is checked.
+        Win.HeldProcess hold = null;
+        try {
+            if (stop && !Logic.IsAdminOnlyFolder(e.ProgramPath, F) && !Win.SignatureKnown(e.ProgramPath) && decide(null) == Verdict.Stop) hold = Win.Hold(e.Pid, e.ProgramPath);
+            v = decide(Win.CheckSignature(e.ProgramPath));
+            if (v == Verdict.Stop) {
+                if (!FirstTime(e, v)) return;
+                Win.HeldProcess h = hold ?? Win.Hold(e.Pid, e.ProgramPath);
+                hold = null;
+                StopIntruder(e, h);
+                return;
+            }
+        } finally { if (hold != null) hold.Dispose(); } // a real browser simply carries on
 
+        if (v == Verdict.Alert && FirstTime(e, v)) {
+            ProcInfo pi = Win.GetProcInfo(e.Pid);
+            ThreadPool.QueueUserWorkItem(_ => Try("Alert details", () => {
+                LogRow row = Describe(e, pi);
+                row.Kind = "Alert";
+                row.Text = What(e) + ". Alert only — nothing was stopped.";
+                EmitLog(row);
+            }));
+        }
+    }
+
+    static string What(FileAccessEvent e) {
+        string n = Path.GetFileName(e.File);
+        return e.AccessText + " '" + (string.IsNullOrEmpty(n) ? e.File : n) + "'";
+    }
+
+    // Slow: signature and hash both read the whole program file.
+    LogRow Describe(FileAccessEvent e, ProcInfo pi) {
+        SigInfo sig = Win.CheckSignature(e.ProgramPath);
+        return new LogRow {
+            Time = DateTime.Now, Program = e.ProgramPath, File = e.File, Access = e.AccessText, User = e.UserName, Pid = e.Pid,
+            CommandLine = pi.CommandLine, ParentPath = pi.ParentPath, Sha256 = Win.Sha256(e.ProgramPath),
+            Publisher = sig.Status == SigStatus.Unsigned ? "Unsigned" : sig.Status + (string.IsNullOrEmpty(sig.Publisher) ? "" : ": " + sig.Publisher)
+        };
+    }
+
+    void StopIntruder(FileAccessEvent e, Win.HeldProcess hold) {
         string done;
-        try { done = Win.Kill(e.Pid, e.ProgramPath); }
-        catch (Exception x) { done = "KILL FAILED: " + x.Message; }
-
-        if (Logic.Same(e.ProgramPath, Win.Me)) {
-            done += ", not firewall-blocked (DecoyGuard self-test)";
-        } else if (Logic.IsWindowsSystemBin(e.ProgramPath, F)) {
-            done += ", not blocked (Windows system binary)";
-        } else {
-            try { Win.Block(e.ProgramPath); done += ", internet blocked"; }
-            catch (Exception x) { done += ", BLOCK FAILED: " + (x.InnerException ?? x).Message; }
-
-            // Safe auto-quarantine: ONLY unsigned intruders outside Windows and Program Files.
-            if (Logic.CanQuarantine(e.ProgramPath, sig, F, Win.Me, true)) {
-                Thread.Sleep(200);
-                try {
-                    Win.QuarantineFile(e.ProgramPath, QuarantineDir, "Stop mode: touched " + fileName);
-                    done += ", quarantined";
-                } catch { }
+        var pi = new ProcInfo();
+        using (hold) {
+            if (hold == null) done = "it had already closed";
+            else {
+                pi = Win.GetProcInfo(e.Pid); // already frozen, so nothing can leave while this is read
+                try { done = hold.Kill(); } catch (Exception x) { done = "KILL FAILED: " + x.Message; }
             }
         }
-
-        row.Kind = "Stopped";
-        row.Text = what + ": " + done + ".";
-        EmitLog(row);
+        bool self = Logic.Same(e.ProgramPath, Win.Me), system = Logic.IsWindowsSystemBin(e.ProgramPath, F);
+        if (self) done += ", not firewall-blocked (DecoyGuard self-test)";
+        else if (system) done += ", not blocked (Windows system binary)";
+        else {
+            try { Win.Block(e.ProgramPath); done += ", internet blocked"; }
+            catch (Exception x) { done += ", BLOCK FAILED: " + (x.InnerException ?? x).Message; }
+        }
+        ThreadPool.QueueUserWorkItem(_ => Try("Stop details", () => {
+            LogRow row = Describe(e, pi);
+            if (!self && !system && Logic.CanQuarantine(e.ProgramPath, Win.CheckSignature(e.ProgramPath), F, Win.Me, true)) {
+                Thread.Sleep(200); // Windows needs a moment to let go of the file
+                try { Win.QuarantineFile(e.ProgramPath, QuarantineDir, "Stop mode: touched " + Path.GetFileName(e.File)); done += ", quarantined"; }
+                catch (Exception x) { done += ", not quarantined (" + x.Message + ")"; }
+            }
+            row.Kind = "Stopped";
+            row.Text = What(e) + ": " + done + ".";
+            EmitLog(row);
+        }));
     }
 
     // ---- Switches & Management (called on a worker thread) ----
@@ -981,6 +1066,23 @@ public class Engine {
         Save();
         Log("Info", np, "Trusted. It may open watched files.");
     }
+
+    // Stops miner, remote-tool and shell alerts for one program or command. It still cannot open watched files.
+    public void Quiet(string key) {
+        string k = key.StartsWith("cmd:", StringComparison.Ordinal) ? CleanTab(key) : Logic.NormalizePath(key);
+        if (string.IsNullOrEmpty(k)) return;
+        lock (gate) { if (!quiet.Contains(k, StringComparer.OrdinalIgnoreCase)) quiet.Add(k); }
+        Save();
+        Log("Info", k, "Alerts turned off. It still cannot open watched files.");
+    }
+    public void Unquiet(string key) {
+        lock (gate) { quiet.RemoveAll(x => string.Equals(x, key, StringComparison.OrdinalIgnoreCase)); }
+        Save();
+        Log("Info", key, "Alerts turned back on.");
+    }
+    public List<string> GetQuiet() { lock (gate) { return new List<string>(quiet); } }
+    public List<string> GetAlertsOff() { lock (gate) { return trusted.Union(quiet, StringComparer.OrdinalIgnoreCase).ToList(); } }
+    public bool IsQuiet(string key) { return GetAlertsOff().Contains(key, StringComparer.OrdinalIgnoreCase); }
 
     public void Untrust(string p) {
         string np = Logic.NormalizePath(p);
@@ -1105,6 +1207,9 @@ public class Engine {
             trusted = new List<string>();
             knownPorts = new List<string>();
             knownStartup = new List<string>();
+            knownDeep = new List<string>();
+            quiet = new List<string>();
+            deepBaseline = false;
         }
         Save();
         Log("Info", "", "Removed decoys, firewall blocks, audit rules, and settings.");

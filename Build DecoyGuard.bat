@@ -13,14 +13,14 @@ if not exist "%CSC%" (
   if /i not "%~1"=="--build-only" pause
   exit /b 1
 )
-echo Building DecoyGuard v3.3.0.0...
+echo Building DecoyGuard v3.4.0.0...
 if exist DecoyGuard.exe del DecoyGuard.exe 2>nul
 if exist DecoyGuard.exe (
   echo DecoyGuard.exe is currently running. Exit DecoyGuard from the system tray and try again.
   if /i not "%~1"=="--build-only" pause
   exit /b 1
 )
-"%CSC%" /nologo /warn:4 /optimize /target:winexe /platform:anycpu /win32manifest:source\app.manifest /win32icon:source\app.ico /out:DecoyGuard.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Xml.dll /r:System.Runtime.Serialization.dll source\Logic.cs source\Win.cs source\Engine.cs source\Ui.cs
+"%CSC%" /nologo /warn:4 /optimize /target:winexe /platform:anycpu /win32manifest:source\app.manifest /win32icon:source\app.ico /out:DecoyGuard.exe /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Xml.dll /r:System.Runtime.Serialization.dll source\Logic.cs source\LogicSafe.cs source\Win.cs source\WinSafe.cs source\UpdateKey.cs source\Engine.cs source\Ui.cs
 if errorlevel 1 (
   echo.
   echo Build failed. Review the compiler output above.
