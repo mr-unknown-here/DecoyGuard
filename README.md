@@ -1,4 +1,4 @@
-# DecoyGuard (v3.4.1)
+# DecoyGuard (v3.4.2)
 
 [![Build, Test & Release](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml)
 
