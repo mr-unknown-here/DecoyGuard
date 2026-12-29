@@ -62,14 +62,14 @@ class LogicTests {
         var odWrite = new FileAccessEvent { File = decoys[0], ProgramPath = @"C:\Program Files\Microsoft OneDrive\OneDrive.exe", Pid = 700, AccessMask = "0x2" };
         var odFake = new FileAccessEvent { File = decoys[0], ProgramPath = @"C:\Users\Alice\AppData\Local\OneDrive.exe", Pid = 701, AccessMask = "0x1" };
         Check("Signed OneDrive read ignored", Logic.Decide(odRead, decoys, browsers, trusted, validOneDrive, true, 100, f) == Verdict.Ignore);
-        Check("Signed OneDrive write stopped", Logic.Decide(odWrite, decoys, browsers, trusted, validOneDrive, true, 100, f) == Verdict.Stop);
+        Check("Signed OneDrive write is paused and asked about", Logic.Decide(odWrite, decoys, browsers, trusted, validOneDrive, true, 100, f) == Verdict.Ask);
         Check("Unsigned fake OneDrive stopped", Logic.Decide(odFake, decoys, browsers, trusted, unsigned, true, 100, f) == Verdict.Stop);
 
         // Browser family + signature enforcement
         Check("Signed Chrome reading Chrome Login Data ignored",
             Logic.Decide(new FileAccessEvent { File = chromeLogin.Path, ProgramPath = @"C:\Program Files\Google\Chrome\Application\chrome.exe", Pid = 800 }, decoys, browsers, trusted, validChrome, true, 100, f) == Verdict.Ignore);
-        Check("Signed Chrome reading Edge Cookies STOPPED (cross-browser)",
-            Logic.Decide(new FileAccessEvent { File = edgeCookies.Path, ProgramPath = @"C:\Program Files\Google\Chrome\Application\chrome.exe", Pid = 800 }, decoys, browsers, trusted, validChrome, true, 100, f) == Verdict.Stop);
+        Check("Signed Chrome reading Edge Cookies is paused and asked about (cross-browser)",
+            Logic.Decide(new FileAccessEvent { File = edgeCookies.Path, ProgramPath = @"C:\Program Files\Google\Chrome\Application\chrome.exe", Pid = 800 }, decoys, browsers, trusted, validChrome, true, 100, f) == Verdict.Ask);
         Check("Signed Edge reading Edge Cookies ignored",
             Logic.Decide(new FileAccessEvent { File = edgeCookies.Path, ProgramPath = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", Pid = 801 }, decoys, browsers, trusted, validEdge, true, 100, f) == Verdict.Ignore);
         Check("Signed Firefox reading Firefox logins.json ignored",
@@ -384,7 +384,31 @@ class LogicTests {
         var login = new BrowserWatch { Path = @"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\Login Data", Family = "chrome" };
         Func<string, string, SigInfo, Verdict> D = (file, prog, sig) => Logic.Decide(new FileAccessEvent { File = file, ProgramPath = prog, Pid = 9, AccessMask = "0x1" }, decoys, new[] { login }, new string[0], sig, true, 1, f);
         string chrome = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
-        Check("Unknown program is stopped without waiting for its signature", D(login.Path, @"C:\T\a.exe", Logic.BestCaseSig) == Verdict.Stop);
+        Check("Unknown program is frozen without waiting for its signature", D(login.Path, @"C:\T\a.exe", Logic.BestCaseSig) == Verdict.Ask);
+        var none = new SigInfo { Status = SigStatus.Unsigned };
+        Func<string, SigInfo> By = n => new SigInfo { Status = SigStatus.Valid, Publisher = n };
+        Check("Firefox importing Chrome passwords is asked about, not killed", D(login.Path, @"C:\Program Files\Mozilla Firefox\firefox.exe", By("Mozilla Corporation")) == Verdict.Ask);
+        Check("Signed code search in a decoy folder is asked about", D(decoys[0], @"C:\Users\Alice\AppData\Local\Programs\Microsoft VS Code\rg.exe", By("Microsoft Corporation")) == Verdict.Ask);
+        Check("Unsigned, revoked and tampered programs are still stopped", new[] { SigStatus.Unsigned, SigStatus.Revoked, SigStatus.Invalid }.All(x => D(login.Path, @"C:\T\a.exe", new SigInfo { Status = x, Publisher = "X" }) == Verdict.Stop));
+        Check("PowerShell and other Windows tools are still stopped", D(login.Path, @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", By("Microsoft Windows")) == Verdict.Stop && D(login.Path, @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe", By("Microsoft Corporation")) == Verdict.Stop);
+        Check("Alert only never asks", Logic.Decide(new FileAccessEvent { File = decoys[0], ProgramPath = @"C:\T\a.exe", Pid = 9 }, decoys, null, null, By("X"), false, 1, f) == Verdict.Alert);
+
+        // Defender exclusions
+        var seen = new List<string>();
+        bool baseline = false;
+        Check("First look only records", Logic.TakeNew(new string[0], seen, ref baseline).Count == 0 && baseline);
+        Check("The very first exclusion is reported", Logic.TakeNew(new[] { "Path|C:\\Users\\Alice\\Downloads" }, seen, ref baseline).Count == 1);
+        Check("It is reported once", Logic.TakeNew(new[] { "path|c:\\users\\alice\\downloads" }, seen, ref baseline).Count == 0);
+        Logic.TakeNew(new string[0], seen, ref baseline);
+        Check("Removed and added again is reported again", Logic.TakeNew(new[] { "Path|C:\\Users\\Alice\\Downloads" }, seen, ref baseline).Count == 1);
+
+        // Hijacked Run entries
+        Func<string, StartupItem> Run = c => new StartupItem { Kind = "Run", Hive = "HKCU", Where = "User registry", Name = "Discord", ValueName = "Discord", Command = c, TargetPath = Logic.ProgramFromCommand(c) };
+        var runKnown = new[] { Logic.DeepKey(Run("C:\\App\\1.0\\Discord.exe --start")) };
+        Check("Unchanged Run entry is quiet", !Logic.IsNewStartup(Run("C:\\App\\1.0\\Discord.exe --start"), runKnown, p => false, true));
+        Check("Signed update of the same app is quiet", !Logic.IsNewStartup(Run("C:\\App\\1.1\\Discord.exe --start"), runKnown, p => true, true));
+        Check("Unsigned swap in a Run entry alerts", Logic.IsNewStartup(Run("C:\\evil\\Discord.exe"), runKnown, p => false, true));
+        Check("Run entry that now starts another signed program alerts", Logic.IsNewStartup(Run("C:\\evil\\anydesk.exe"), runKnown, p => true, true));
         Check("Chrome is never stopped before its signature is checked", D(login.Path, chrome, Logic.BestCaseSig) == Verdict.Ignore);
         Check("Chrome's path without a signature is stopped", D(login.Path, chrome, null) == Verdict.Stop);
         Check("Admin-only folders", Logic.IsAdminOnlyFolder(chrome, f) && !Logic.IsAdminOnlyFolder(@"C:\Users\Alice\x.exe", f));

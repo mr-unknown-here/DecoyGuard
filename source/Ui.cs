@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.4.0.0")]
-[assembly: AssemblyFileVersion("3.4.0.0")]
+[assembly: AssemblyVersion("3.4.1.0")]
+[assembly: AssemblyFileVersion("3.4.1.0")]
 
 namespace DecoyGuard {
 static class T {
@@ -190,6 +190,48 @@ static class DarkDialog {
             f.StartPosition = owner == null ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
             return (owner == null ? f.ShowDialog() : f.ShowDialog(owner)) == DialogResult.Yes;
         }
+    }
+
+    // Not modal, so it also works while another window is open. Closing the window closes the program: the safe choice.
+    public static void AskIntruder(AskRequest r, Action<AskAnswer> answer) {
+        if (r.Done) return;
+        var f = BaseForm("DecoyGuard paused a program", 560, 330);
+        string name = Path.GetFileName(r.Program), file = Path.GetFileName(r.File);
+        var lbl = new TextBox {
+            Text = string.Join(Environment.NewLine, new[] {
+                name + " opened '" + file + "'. It is paused and can do nothing until you choose.", "",
+                r.Changed ? "WARNING: you trusted this app before, but its file has changed since. Allow it only if you just updated it."
+                    : "It has a valid signature, so this may be normal: a search, a backup, or a browser importing passwords. If you do not know the signer below, or did not start anything like that, close it.", "",
+                "Signed by: " + (r.Publisher == "" ? "nobody" : r.Publisher),
+                "Program: " + r.Program,
+                "File: " + r.File,
+                "Started by: " + (r.ParentPath == "" ? "unknown" : r.ParentPath),
+                "Command: " + r.CommandLine, "",
+                "Without an answer within 2 minutes it is closed. 'Always allow' also lets it open your saved browser passwords."
+            }),
+            ReadOnly = true, Multiline = true, BorderStyle = BorderStyle.None, BackColor = T.Bg, ForeColor = T.Text, Font = T.F(13), ScrollBars = ScrollBars.Vertical
+        };
+        lbl.SetBounds(T.P(22), T.P(18), T.P(516), T.P(244));
+        lbl.Select(0, 0);
+        var bar = new Panel { Dock = DockStyle.Bottom, Height = T.P(58), BackColor = T.Side };
+        bool picked = false;
+        Action<AskAnswer> pick = a => { if (picked) return; picked = true; answer(a); f.Close(); };
+        var close = new Btn("Close it", () => pick(AskAnswer.Close), T.Good);
+        var once = new Btn("Allow this time", () => pick(AskAnswer.AllowOnce));
+        var always = new Btn("Always allow", () => pick(AskAnswer.AlwaysAllow), T.Bad);
+        close.Location = new Point(T.P(538) - close.Width, T.P(12));
+        once.Location = new Point(close.Left - once.Width - T.P(8), T.P(12));
+        always.Location = new Point(once.Left - always.Width - T.P(8), T.P(12));
+        bar.Controls.AddRange(new Control[] { close, once, always });
+        f.Controls.Add(lbl); // first, so that a key pressed by accident does not press a button
+        f.Controls.Add(bar);
+        f.StartPosition = FormStartPosition.CenterScreen;
+        f.TopMost = true;
+        f.ShowInTaskbar = true;
+        f.FormClosed += (s, e) => { pick(AskAnswer.Close); f.Dispose(); };
+        r.Finished += () => { try { if (f.IsHandleCreated && !f.IsDisposed) f.BeginInvoke(new Action(f.Close)); } catch (InvalidOperationException) { } };
+        f.Show();
+        if (r.Done) f.Close();
     }
 
     public static void ShowInfo(IWin32Window owner, string title, string message) {
@@ -693,6 +735,7 @@ class Main : Form {
 
         var h = Handle; // ensure handle exists while hidden in tray
         en.Logged += r => Post(() => OnLog(r));
+        en.Asking += r => Post(() => DarkDialog.AskIntruder(r, a => Task.Run(() => en.Answer(r, a))));
         en.Changed += () => Post(ShowState);
 
         ReadOldLog();
@@ -865,7 +908,7 @@ class Main : Form {
         });
         sStop = new SwitchRow("Stop intruders", "", on => {
             if (!on) { if (Ask("Switch to alert only?")) en.SetStopMode(false); }
-            else if (Ask("Any untrusted app that opens your decoy files or browser passwords will be closed, blocked from the internet, and (if unsigned) quarantined.\n\nDecoyGuard reacts right after an app touches a watched file — it stops intruders fast, though a very quick app could grab a little data first.\n\nUse Alert Only for a day or two first so you can trust your backup or sync apps.", "Enable", "Cancel", true))
+            else if (Ask("Unknown apps that open your decoy files or browser passwords will be closed, blocked from the internet, and quarantined. Signed apps are paused while DecoyGuard asks you.\n\nDecoyGuard reacts right after an app touches a watched file — it stops intruders fast, though a very quick app could grab a little data first.\n\nUse Alert Only for a day or two first so you can trust your backup or sync apps.", "Enable", "Cancel", true))
                 en.SetStopMode(true);
             ShowState();
         });
@@ -1030,7 +1073,7 @@ class Main : Form {
             tPorts.Set(en.BlockInbound ? "All incoming blocked" : en.OpenPorts == 0 ? "Nothing unknown" : en.OpenPorts + " unknown, check Network", en.BlockInbound || en.OpenPorts == 0 ? T.Good : T.Warn);
 
             if (!en.Watching) bad.Add("Decoy guard is off");
-            else if (!en.AuditHealthy) bad.Add("audit rule repair needed");
+            else if (!en.AuditHealthy) bad.Add("decoy guard needs repair");
 
             shieldOk = bad.Count == 0 && !cut;
             if (cut || bad.Any(b => b.Contains("Defender is off") || b.Contains("firewall is off"))) shield = T.Bad;
@@ -1039,7 +1082,7 @@ class Main : Form {
 
             bTitle.Text = cut ? "Network is disconnected" : shieldOk ? "Protection is on" : bad.Count == 1 ? "1 thing needs attention" : bad.Count + " things need attention";
             bSub.Text = cut ? "Click Reconnect to restore your network adapters." : shieldOk
-                ? (en.StopMode ? "Untrusted apps touching watched files are closed, blocked, and quarantined" : "Alert only: notifies you on access, nothing is killed")
+                ? (en.StopMode ? "Unknown apps touching watched files are stopped. Signed apps are paused until you choose" : "Alert only: notifies you on access, nothing is killed")
                 : char.ToUpper(bad[0][0]) + string.Join(", ", bad.ToArray()).Substring(1);
 
             UpdateTrayIcon(shield, shieldOk, cut ? "DecoyGuard - Network CUT" : shieldOk ? (en.StopMode ? "DecoyGuard - Active (Stop mode)" : "DecoyGuard - Active (Alert only)") : "DecoyGuard - " + bad.Count + " issue(s)");
@@ -1051,7 +1094,7 @@ class Main : Form {
             : "Watches hidden fake files and your browser passwords and cookies";
         sStop.Sw.Checked = en.StopMode;
         sStop.Desc = en.StopMode
-            ? "On: closes, blocks, and quarantines untrusted apps that open watched files"
+            ? "On: stops unknown apps that open watched files, and asks you about signed ones"
             : "Off: alerts only (recommended while verifying your trusted apps)";
         sKeep.Sw.Checked = en.KeepOn;
         sIn.Sw.Checked = en.BlockInbound;

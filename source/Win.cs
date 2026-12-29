@@ -741,13 +741,17 @@ public static partial class Win {
     }
 
     // ---- Defender Exclusions ----
-    public static List<ExclusionItem> GetDefenderExclusions() {
+    public static List<ExclusionItem> GetDefenderExclusions() { bool ok; return GetDefenderExclusions(out ok); }
+    // ok is false when Defender could not be read, so an empty answer is not mistaken for "no exclusions".
+    public static List<ExclusionItem> GetDefenderExclusions(out bool ok) {
+        ok = false;
         var list = new List<ExclusionItem>();
         try {
             foreach (ManagementBaseObject o in Query(@"root\Microsoft\Windows\Defender", "SELECT ExclusionPath, ExclusionExtension, ExclusionProcess FROM MSFT_MpPreference")) {
                 AddExclusions(list, "Path", o["ExclusionPath"] as string[]);
                 AddExclusions(list, "Extension", o["ExclusionExtension"] as string[]);
                 AddExclusions(list, "Process", o["ExclusionProcess"] as string[]);
+                ok = true;
             }
         } catch { }
         return list.OrderByDescending(x => x.Broad).ThenBy(x => x.Kind).ThenBy(x => x.Value, StringComparer.OrdinalIgnoreCase).ToList();
@@ -1338,6 +1342,16 @@ public static partial class Win {
         } catch { }
     }
 
+    // For a shortcut, what it opens matters more than the shortcut itself.
+    static StartupItem StartupFile(string path, string name, string where, string hive) {
+        string target = path, args = "";
+        if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) try {
+            ResolveShortcut(path, out target, out args);
+            if (string.IsNullOrEmpty(target)) target = path;
+        } catch { target = path; args = ""; }
+        return new StartupItem { Name = name, Command = string.IsNullOrEmpty(args) ? target : "\"" + target + "\" " + args, Path = path, TargetPath = target, Where = where, Kind = "StartupFolder", Hive = hive, ValueName = name };
+    }
+
     // Zero-lag background persistence baseline: zero Process.GetProcesses(), zero Schedule.Service COM walk, zero WindowsApps exe scans.
     public static List<StartupItem> StartupQuick() {
         var l = new List<StartupItem>();
@@ -1361,7 +1375,7 @@ public static partial class Win {
                 foreach (string x in Directory.GetFiles(uDir)) {
                     if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
                     string fn = Path.GetFileName(x);
-                    l.Add(new StartupItem { Name = fn, Command = x, Path = x, TargetPath = x, Where = "User Startup folder", Kind = "StartupFolder", Hive = "HKCU", ValueName = fn });
+                    l.Add(StartupFile(x, fn, "User Startup folder", "HKCU"));
                 }
             }
             string cDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup);
@@ -1369,7 +1383,7 @@ public static partial class Win {
                 foreach (string x in Directory.GetFiles(cDir)) {
                     if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
                     string fn = Path.GetFileName(x);
-                    l.Add(new StartupItem { Name = fn, Command = x, Path = x, TargetPath = x, Where = "All-users Startup folder", Kind = "StartupFolder", Hive = "HKLM", ValueName = fn });
+                    l.Add(StartupFile(x, fn, "All-users Startup folder", "HKLM"));
                 }
             }
         } catch { }

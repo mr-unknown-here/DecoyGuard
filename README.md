@@ -1,4 +1,4 @@
-# DecoyGuard (v3.4)
+# DecoyGuard (v3.4.1)
 
 [![Build, Test & Release](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml/badge.svg)](https://github.com/mr-unknown-here/DecoyGuard/actions/workflows/build-and-release.yml)
 
@@ -35,6 +35,9 @@ It is important to be clear about what a user-mode security tool can and cannot 
   - Recognizes validly signed **OneDrive / Dropbox / Google Drive** for *read-only* decoy sync so Stop mode does not kill your cloud backup (while still stopping writes/deletes).
   - **Self-healing drift detection** every 5 minutes checks `auditpol`, decoy existence, SACLs, and newly created browser profiles.
   - **Clean teardown** removes SACLs and restores `auditpol` when Decoy Guard is switched off.
+  - **Asks about signed apps:** in Stop mode, unknown programs are stopped at once. Apps with a valid signature (a code search, a backup, a browser importing passwords) are paused while you choose **Close it**, **Allow this time** or **Always allow**. Without an answer within 2 minutes the app is closed, but not blocked or quarantined.
+  - **Trust follows the program, not the path:** a trusted app must keep the same signer, or the same SHA-256 if it is unsigned. If its file changes, DecoyGuard asks again.
+  - **End-to-end health check:** every 5 minutes DecoyGuard opens a watched file itself and confirms that Windows reports it. If not, it reconnects, or warns you.
 - **Security & reliability hardening**
   - `C:\ProgramData\DecoyGuard` ACL restricted to `Administrators` and `SYSTEM` only (standard-user malware cannot read your decoy map or trusted list).
   - Single-instance `EventWaitHandle` protected with Admin/SYSTEM-only ACLs (`Global\DecoyGuard.Show.v3`).

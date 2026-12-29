@@ -36,7 +36,23 @@ public class DecoyStatus {
     }
 }
 
+public enum AskAnswer { Close, AllowOnce, AlwaysAllow, NoAnswer }
+
+// A paused program that waits for the user's choice.
+public class AskRequest {
+    public string Program = "", Publisher = "", File = "", Access = "", CommandLine = "", ParentPath = "";
+    public bool Changed; // on the trusted list, but no longer the file that was trusted
+    public volatile bool Done;
+    public event Action Finished;
+    internal readonly List<Win.HeldProcess> Holds = new List<Win.HeldProcess>();
+    internal readonly List<string> Keys = new List<string>();
+    internal Timer Timer;
+    internal FileAccessEvent Event;
+    internal void Finish() { Action h = Finished; if (h != null) h(); }
+}
+
 public class Engine {
+    public event Action<AskRequest> Asking;
     public event Action<LogRow> Logged;
     public event Action Changed;
 
@@ -52,6 +68,14 @@ public class Engine {
     DateTime lastDnsRefresh = DateTime.MinValue;
     string lastHostsStamp = "";
     bool rdpWasOn;
+    readonly object repairGate = new object();
+    readonly HashSet<string> busyKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);    // being checked, or waiting for an answer
+    readonly HashSet<string> allowedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // running copies that may continue
+    readonly Dictionary<string, AskRequest> asks = new Dictionary<string, AskRequest>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, string> trustIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // path -> signer or hash
+    bool startupBaseline, exclusionBaseline, pinOldTrust, pulseFailed;
+    volatile string pulseFile = "";
+    long lastPulse;
     readonly string dir, settingsFile, logFile, oldLogFile, auditFile, auditCheckFile;
     public readonly Folders F = Win.Folders();
 
@@ -64,7 +88,9 @@ public class Engine {
     DateTime lastUpdateCheck = DateTime.MinValue;
     string lastNotifiedUpdateTag = "";
     const long MaxLogBytes = 5 * 1024 * 1024;
-    const int CurrentSchema = 4;
+    const int CurrentSchema = 5;
+    public int AskTimeoutMs = 120000;
+    public int PulseWaitMs = 15000;
     public int MinerTickMs = 30000;
     public const int AwaySeconds = 300;
     bool reviewTrust, deepBaseline;
@@ -219,6 +245,14 @@ public class Engine {
             quiet = list("quiet");
             knownDeep = list("startupDeep");
             deepBaseline = s("deepBaseline") == "1";
+            // 3.4 already watched exclusions, so an empty list saved by it means "none".
+            startupBaseline = schema < 5 ? knownStartup.Count > 0 : s("startupBaseline") == "1";
+            exclusionBaseline = schema < 5 ? schema == 4 || knownExclusions.Count > 0 : s("exclusionBaseline") == "1";
+            pinOldTrust = schema < 5 && trusted.Count > 0;
+            foreach (string t in list("trustedId")) {
+                int bar = t.IndexOf('|');
+                if (bar > 0) trustIds[t.Substring(0, bar)] = t.Substring(bar + 1);
+            }
             // Before 3.4, "Trust app" on a miner or remote-tool alert also gave access to password files.
             reviewTrust = schema < 4 && trusted.Count > 0;
 
@@ -252,6 +286,9 @@ public class Engine {
                 "decoys=" + l(decoys),
                 "customDecoys=" + l(customDecoys),
                 "trusted=" + l(trusted),
+                "trustedId=" + l(trustIds.Select(x => x.Key + "|" + x.Value).ToList()),
+                "startupBaseline=" + b(startupBaseline),
+                "exclusionBaseline=" + b(exclusionBaseline),
                 "quiet=" + l(quiet),
                 "startupDeep=" + l(knownDeep),
                 "deepBaseline=" + b(deepBaseline),
@@ -321,13 +358,24 @@ public class Engine {
 
     public void Stop() {
         quit = true;
-        lock (gate) {
-            if (watcher != null) {
-                watcher.Dispose();
-                watcher = null;
-            }
+        SetWatcher(null);
+        // Nothing may stay frozen after DecoyGuard closes.
+        for (int i = 0; i < 60; i++) {
+            List<AskRequest> open;
+            lock (asks) { open = asks.Values.ToList(); }
+            foreach (AskRequest r in open) Answer(r, AskAnswer.NoAnswer);
+            lock (busyKeys) { if (busyKeys.Count == 0) break; }
+            Thread.Sleep(50);
         }
     }
+
+    // Closing a watcher waits for its running callbacks, and those need the gate, so never close it inside the gate.
+    void SetWatcher(IDisposable w) {
+        IDisposable old;
+        lock (gate) { old = watcher; watcher = w; }
+        if (old != null) old.Dispose();
+    }
+    IDisposable NewWatcher() { return Win.StartWatcher(OnXml, m => Log("Error", "", "Log watcher: " + m)); }
 
     void Try(string what, Action a) {
         try { a(); }
@@ -338,6 +386,7 @@ public class Engine {
         Try("Startup check", () => { AutoStart = Win.AutoStartOn(); });
         lastHostsStamp = Win.GetHostsStamp();
         rdpWasOn = Win.IsRdpEnabled();
+        Try("Trusted apps", PinOldTrust);
         if (GuardOn) Try("Decoy guard", StartGuard);
         for (int tick = 0; !quit; tick++) {
             bool medium = tick % 6 == 0;   // every 60s
@@ -522,22 +571,9 @@ public class Engine {
             avWasOff = off;
 
             // Monitor Defender exclusions (catches malware adding C:\ or .exe exclusions)
-            List<ExclusionItem> excl = Win.GetDefenderExclusions();
-            lock (gate) {
-                bool firstEx = knownExclusions.Count == 0;
-                for (int i = 0; i < excl.Count; i++) {
-                    ExclusionItem ex = excl[i];
-                    if (!knownExclusions.Contains(ex.Key, StringComparer.OrdinalIgnoreCase)) {
-                        knownExclusions.Add(ex.Key);
-                        changed = true;
-                        if (!firstEx) {
-                            Log("Alert", ex.Value, "New Defender " + ex.Kind.ToLowerInvariant() + " exclusion added: " + ex.Value + (ex.Broad ? " (BROAD / DANGEROUS)" : ""));
-                        } else if (ex.Broad) {
-                            Log("Alert", ex.Value, "Broad Defender " + ex.Kind.ToLowerInvariant() + " exclusion detected: " + ex.Value);
-                        }
-                    }
-                }
-            }
+            bool exclusionsRead;
+            List<ExclusionItem> excl = Win.GetDefenderExclusions(out exclusionsRead);
+            if (exclusionsRead && CheckExclusions(excl)) changed = true;
 
             // Monitor hosts file via single NTFS stat (zero read unless modified)
             string stamp = Win.GetHostsStamp();
@@ -616,17 +652,7 @@ public class Engine {
         }
 
         if (slow) {
-            List<StartupItem> startup = Win.StartupQuick();
-            lock (gate) {
-                bool firstS = knownStartup.Count == 0;
-                foreach (StartupItem s in startup) {
-                    if (!knownStartup.Contains(s.Key, StringComparer.OrdinalIgnoreCase)) {
-                        knownStartup.Add(s.Key);
-                        changed = true;
-                        if (!firstS) Log("Alert", s.TargetPath != "" ? s.TargetPath : s.Path, "'" + s.Name + "' was added to " + s.Where + ".");
-                    }
-                }
-            }
+            if (CheckRunEntries(Win.StartupQuick())) changed = true;
 
             if (GuardOn) {
                 CheckAndRepairDrift();
@@ -637,7 +663,80 @@ public class Engine {
         if (changed) Save();
     }
 
-    void CheckAndRepairDrift() {
+    // Returns true when there is something new to save.
+    public bool CheckExclusions(List<ExclusionItem> now) {
+        List<string> fresh;
+        bool first, changed;
+        lock (gate) {
+            var before = new List<string>(knownExclusions);
+            first = !exclusionBaseline;
+            fresh = Logic.TakeNew(now.Select(x => x.Key), knownExclusions, ref exclusionBaseline);
+            changed = first || !before.SequenceEqual(knownExclusions, StringComparer.OrdinalIgnoreCase);
+        }
+        foreach (ExclusionItem ex in now) {
+            if (fresh.Contains(ex.Key, StringComparer.OrdinalIgnoreCase)) Log("Alert", ex.Value, "New Defender " + ex.Kind.ToLowerInvariant() + " exclusion added: " + ex.Value + (ex.Broad ? " (BROAD / DANGEROUS)" : ""));
+            else if (first && ex.Broad) Log("Alert", ex.Value, "Broad Defender " + ex.Kind.ToLowerInvariant() + " exclusion detected: " + ex.Value);
+        }
+        return changed;
+    }
+
+    // Registry Run entries and Startup folders, including known entries that now start something else.
+    public bool CheckRunEntries(List<StartupItem> now) {
+        bool changed = false;
+        foreach (StartupItem s in now) {
+            string key = Logic.DeepKey(s), nameOnly = CleanTab(s.Key);
+            List<string> known;
+            bool baseline;
+            lock (gate) { known = new List<string>(knownStartup); baseline = startupBaseline; }
+            if (known.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
+            bool old = known.Contains(nameOnly, StringComparer.OrdinalIgnoreCase); // before 3.4.1 only the name was saved
+            bool seen = known.Any(k => k.StartsWith(nameOnly + "|", StringComparison.OrdinalIgnoreCase));
+            bool tell = baseline && !old && Logic.IsNewStartup(s, known, p => Win.CheckSignature(p).IsTrustedSig, true);
+            lock (gate) {
+                knownStartup.RemoveAll(k => string.Equals(k, nameOnly, StringComparison.OrdinalIgnoreCase));
+                knownStartup.Add(key);
+            }
+            changed = true;
+            if (tell) Log("Alert", s.TargetPath != "" ? s.TargetPath : s.Path, seen
+                ? "'" + s.Name + "' in " + s.Where + " was changed. It now starts: " + s.Command
+                : "'" + s.Name + "' was added to " + s.Where + ".");
+        }
+        lock (gate) { if (!startupBaseline) { startupBaseline = true; changed = true; } }
+        return changed;
+    }
+
+    // Opens a watched file itself and waits for Windows to report it. This proves the whole chain works, not only the settings.
+    bool Pulse() {
+        foreach (string p in GetDecoys().Concat(GetBrowserFiles().Select(b => b.Path)).Where(File.Exists)) {
+            pulseFile = p;
+            Interlocked.Exchange(ref lastPulse, 0);
+            try { using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1)) fs.ReadByte(); }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+            for (int t = 0; t < PulseWaitMs && !quit && GuardOn; t += 50) {
+                if (Interlocked.Read(ref lastPulse) != 0) return true;
+                Thread.Sleep(50);
+            }
+            return quit || !GuardOn || Interlocked.Read(ref lastPulse) != 0;
+        }
+        return false;
+    }
+
+    bool CheckPulse() {
+        bool ok = Pulse(), was = pulseFailed;
+        if (!ok) {
+            try { SetWatcher(NewWatcher()); ok = Pulse(); } catch (Exception x) { Log("Error", "", "Could not reconnect to the Windows Security log: " + x.Message); }
+            if (quit || !GuardOn) { SetWatcher(null); return true; } // switched off while this was running
+            if (ok) Log("Fixed", "", "DecoyGuard had stopped receiving file alerts from Windows. Reconnected.");
+        } else if (was) Log("Fixed", "", "File alerts from Windows are arriving again.");
+        if (!ok && !was) Log("Alert", "", "DecoyGuard is NOT receiving file alerts from Windows, so it cannot see intruders. Check that the 'Windows Event Log' service is running, then restart the PC.");
+        pulseFailed = !ok;
+        return ok;
+    }
+
+    void CheckAndRepairDrift() { lock (repairGate) Repair(); }
+
+    void Repair() {
         bool ok = true;
         if (!Win.IsFileAuditOn(auditCheckFile)) {
             ok = false;
@@ -685,6 +784,7 @@ public class Engine {
         lock (gate) { browserFiles = latest; }
         if (repaired > 0) Log("Fixed", "", "Applied auditing to " + repaired + " new or recreated browser credential file(s).");
 
+        if (!CheckPulse()) ok = false;
         AuditHealthy = ok;
     }
 
@@ -694,12 +794,7 @@ public class Engine {
             return;
         }
         CheckAndRepairDrift();
-        lock (gate) {
-            if (watcher == null) {
-                watcher = Win.StartWatcher(OnXml, m => Log("Error", "", "Log watcher: " + m));
-            }
-        }
-        Log("Info", "", "Decoy guard health check and repair completed.");
+        Log("Info", "", AuditHealthy ? "Decoy guard health check passed. File alerts are arriving." : "Decoy guard health check finished, but something still needs attention.");
     }
 
     // ---- Decoy generation ----
@@ -810,7 +905,7 @@ public class Engine {
             }
             if (decoys.Count == 0 && browserFiles.Count == 0) throw new Exception("There was nothing to watch.");
 
-            watcher = Win.StartWatcher(OnXml, m => Log("Error", "", "Log watcher: " + m));
+            watcher = NewWatcher();
             AuditHealthy = true;
         }
         Log("Info", "", "Watching " + DecoyCount + " decoy file(s) and " + BrowserFileCount + " browser credential file(s).");
@@ -908,8 +1003,16 @@ public class Engine {
         }
     }
 
+    static string InstanceKey(FileAccessEvent e) { return e.Pid + "|" + Win.StartTicks(e.Pid) + "|" + e.ProgramPath; }
+    void Allow(string key) { lock (busyKeys) { if (allowedKeys.Count > 512) allowedKeys.Clear(); allowedKeys.Add(key); } }
+
     public void Handle(FileAccessEvent e) {
         if (e == null) return;
+        int own = Process.GetCurrentProcess().Id;
+        if (e.Pid == own) {
+            if (Logic.Same(e.File, pulseFile)) Interlocked.Exchange(ref lastPulse, 1);
+            return;
+        }
         List<string> decSnap, trustSnap;
         List<BrowserWatch> bwSnap;
         lock (gate) {
@@ -917,41 +1020,148 @@ public class Engine {
             trustSnap = new List<string>(trusted);
             bwSnap = new List<BrowserWatch>(browserFiles);
         }
-        int own = Process.GetCurrentProcess().Id;
         bool stop = StopMode;
-        Func<SigInfo, Verdict> decide = s => Logic.Decide(e, decSnap, bwSnap, trustSnap, s, stop, own, F);
+        // Being on the trusted list is not enough, so it is checked separately: the file must still be the one that was trusted.
+        Func<SigInfo, Verdict> decide = s => Logic.Decide(e, decSnap, bwSnap, null, s, stop, own, F);
+        Verdict worst = decide(null);
+        bool listed = worst != Verdict.Ignore && trustSnap.Any(t => Logic.Same(t, e.ProgramPath));
 
         // Checking a signature reads the whole file, and malware is often padded to hundreds of MB to make that slow.
         // So decide without it whenever it cannot matter, and freeze before doing anything else.
-        Verdict v = decide(Logic.BestCaseSig);
-        if (v == Verdict.Stop) {
-            if (FirstTime(e, v)) StopIntruder(e, Win.Hold(e.Pid, e.ProgramPath));
+        Verdict best = decide(Logic.BestCaseSig);
+        if (best == Verdict.Stop && !listed) {
+            if (FirstTime(e, best)) StopIntruder(e, Win.Hold(e.Pid, e.ProgramPath));
             return;
         }
-        // It claims to be a browser or sync app. If it runs from a folder malware can write to, hold it while that is checked.
-        Win.HeldProcess hold = null;
+        // Hold it while it is checked: always when it could be an intruder, and also when it claims to be a browser or
+        // sync app but runs from a folder malware can write to.
+        bool freeze = stop && worst == Verdict.Stop
+            && (listed || best == Verdict.Ask || (!Logic.IsAdminOnlyFolder(e.ProgramPath, F) && !Win.SignatureKnown(e.ProgramPath)));
+        if (!freeze && !listed) { Judge(e, null, null, false, decide); return; }
+
+        string key = InstanceKey(e);
+        lock (busyKeys) { if (allowedKeys.Contains(key) || !busyKeys.Add(key)) return; }
+        Win.HeldProcess hold = freeze ? Win.Hold(e.Pid, e.ProgramPath) : null;
+        // The slow part runs elsewhere, so a second intruder is frozen without waiting for this one.
+        ThreadPool.QueueUserWorkItem(_ => {
+            bool waiting = false;
+            try { waiting = Judge(e, key, hold, listed, decide); }
+            catch (Exception x) { Log("Error", e.ProgramPath, "Could not check a program: " + x.Message); if (hold != null) hold.Dispose(); }
+            finally { if (!waiting) lock (busyKeys) busyKeys.Remove(key); }
+        });
+    }
+
+    // Final decision, once the signature is known. Returns true while the program is paused and waits for an answer.
+    bool Judge(FileAccessEvent e, string key, Win.HeldProcess hold, bool listed, Func<SigInfo, Verdict> decide) {
         try {
-            if (stop && !Logic.IsAdminOnlyFolder(e.ProgramPath, F) && !Win.SignatureKnown(e.ProgramPath) && decide(null) == Verdict.Stop) hold = Win.Hold(e.Pid, e.ProgramPath);
-            v = decide(Win.CheckSignature(e.ProgramPath));
+            if (listed && TrustHolds(e.ProgramPath)) { Allow(key); return false; }
+            SigInfo sig = Win.CheckSignature(e.ProgramPath);
+            Verdict v = decide(sig);
+            if (v == Verdict.Ask && Logic.Same(e.ProgramPath, Win.Me)) v = Verdict.Stop; // the self-test
+            if (v == Verdict.Stop && listed) v = Verdict.Ask; // the file changed: perhaps an update, perhaps a swap
             if (v == Verdict.Stop) {
-                if (!FirstTime(e, v)) return;
+                if (!FirstTime(e, v)) return false;
                 Win.HeldProcess h = hold ?? Win.Hold(e.Pid, e.ProgramPath);
                 hold = null;
                 StopIntruder(e, h);
-                return;
+                return false;
             }
+            string note = ". Alert only — nothing was stopped.";
+            if (v == Verdict.Ask) {
+                Win.HeldProcess h = hold ?? Win.Hold(e.Pid, e.ProgramPath);
+                hold = null;
+                if (h != null) { AskUser(e, key ?? InstanceKey(e), h, sig, listed); return true; }
+                note = ". It had already closed, so nothing was stopped.";
+                v = Verdict.Alert;
+            }
+            if (v == Verdict.Alert && FirstTime(e, v)) {
+                ProcInfo pi = Win.GetProcInfo(e.Pid);
+                ThreadPool.QueueUserWorkItem(_ => Try("Alert details", () => {
+                    LogRow row = Describe(e, pi);
+                    bool test = Logic.Same(e.ProgramPath, Win.Me);
+                    row.Kind = test ? "Passed" : "Alert";
+                    row.Text = test ? "Test passed. DecoyGuard noticed a program opening a fake file."
+                        : What(e) + note + (listed ? " You trusted this app, but its file has changed since. If you updated it, trust it again." : "");
+                    EmitLog(row);
+                }));
+            }
+            return false;
         } finally { if (hold != null) hold.Dispose(); } // a real browser simply carries on
+    }
 
-        if (v == Verdict.Alert && FirstTime(e, v)) {
-            ProcInfo pi = Win.GetProcInfo(e.Pid);
-            ThreadPool.QueueUserWorkItem(_ => Try("Alert details", () => {
-                LogRow row = Describe(e, pi);
-                bool test = Logic.Same(e.ProgramPath, Win.Me);
-                row.Kind = test ? "Passed" : "Alert";
-                row.Text = test ? "Test passed. DecoyGuard noticed a program opening a fake file." : What(e) + ". Alert only — nothing was stopped.";
-                EmitLog(row);
-            }));
+    // ---- Ask first: signed apps, and trusted apps whose file changed ----
+    void AskUser(FileAccessEvent e, string key, Win.HeldProcess hold, SigInfo sig, bool changed) {
+        ProcInfo pi = Win.GetProcInfo(e.Pid);
+        AskRequest r;
+        lock (busyKeys) busyKeys.Add(key);
+        lock (asks) {
+            // More copies of the same program wait for the same answer.
+            if (asks.TryGetValue(e.ProgramPath, out r)) { r.Holds.Add(hold); r.Keys.Add(key); return; }
+            r = new AskRequest {
+                Program = e.ProgramPath, Publisher = sig.Status == SigStatus.Valid ? sig.Publisher : "", File = e.File, Access = e.AccessText,
+                CommandLine = pi.CommandLine, ParentPath = pi.ParentPath, Changed = changed, Event = e
+            };
+            r.Holds.Add(hold);
+            r.Keys.Add(key);
+            asks[e.ProgramPath] = r;
+            r.Timer = new Timer(_ => Answer(r, AskAnswer.NoAnswer), null, AskTimeoutMs, Timeout.Infinite);
         }
+        EmitLog(new LogRow {
+            Time = DateTime.Now, Kind = "Alert", Program = r.Program, File = r.File, Access = r.Access, User = e.UserName, Pid = e.Pid,
+            CommandLine = r.CommandLine, ParentPath = r.ParentPath, Publisher = r.Publisher == "" ? "Unsigned" : "Valid: " + r.Publisher,
+            Text = What(e) + ". Paused until you choose what to do." + (changed ? " You trusted this app, but its file has changed since." : "")
+        });
+        Action<AskRequest> h = Asking;
+        if (h != null) h(r);
+        if (quit) Answer(r, AskAnswer.NoAnswer);
+    }
+
+    public void Answer(AskRequest r, AskAnswer a) {
+        lock (asks) {
+            if (r.Done) return;
+            r.Done = true;
+            asks.Remove(r.Program);
+        }
+        r.Timer.Dispose();
+        try {
+            if (a == AskAnswer.AllowOnce || a == AskAnswer.AlwaysAllow) {
+                if (a == AskAnswer.AlwaysAllow) Try("Trust", () => Trust(r.Program));
+                foreach (string k in r.Keys) Allow(k);
+                foreach (Win.HeldProcess h in r.Holds) h.Dispose();
+                if (a == AskAnswer.AllowOnce) Log("Info", r.Program, "Allowed until it closes.");
+            } else {
+                string done = "";
+                foreach (Win.HeldProcess h in r.Holds) using (h) {
+                    try { done = h.Kill(); } catch (Exception x) { done = "KILL FAILED: " + x.Message; }
+                }
+                EmitLog(new LogRow {
+                    Time = DateTime.Now, Kind = "Stopped", Program = r.Program, File = r.File, Access = r.Access, User = r.Event.UserName, Pid = r.Event.Pid,
+                    CommandLine = r.CommandLine, ParentPath = r.ParentPath, Publisher = r.Publisher == "" ? "Unsigned" : "Valid: " + r.Publisher,
+                    Text = What(r.Event) + ": " + done + (a == AskAnswer.NoAnswer ? " because nobody answered" : " as you chose") + ". Not blocked or quarantined."
+                });
+            }
+        } finally {
+            lock (busyKeys) foreach (string k in r.Keys) busyKeys.Remove(k);
+            r.Finish();
+        }
+    }
+
+    bool TrustHolds(string path) {
+        string saved;
+        lock (gate) { trustIds.TryGetValue(Logic.NormalizePath(path), out saved); }
+        return !string.IsNullOrEmpty(saved) && string.Equals(saved, Win.Identity(path), StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Before 3.4.1 only the path was saved. Remember what is there now.
+    void PinOldTrust() {
+        if (!pinOldTrust) return;
+        pinOldTrust = false;
+        foreach (string p in GetTrusted()) {
+            string id = Win.Identity(p);
+            if (id != "") lock (gate) trustIds[p] = id;
+        }
+        Save();
+        Log("Info", "", "Trusted apps are now also checked by signer or file contents, not only by location. Please look through Decoys & Rules > Trusted apps once.");
     }
 
     static string What(FileAccessEvent e) {
@@ -1028,11 +1238,11 @@ public class Engine {
             List<string> decSnap;
             List<BrowserWatch> bwSnap;
             lock (gate) {
-                if (watcher != null) { watcher.Dispose(); watcher = null; }
                 GuardOn = false;
                 decSnap = new List<string>(decoys);
                 bwSnap = new List<BrowserWatch>(browserFiles);
             }
+            SetWatcher(null);
             // Clean teardown: remove SACLs and restore auditpol so the Security Event Log isn't flooded while off.
             foreach (string d in decSnap) Try("Remove decoy audit", () => Win.WatchFile(d, false, false));
             foreach (BrowserWatch b in bwSnap) Try("Remove browser audit", () => Win.WatchFile(b.Path, true, false));
@@ -1045,7 +1255,7 @@ public class Engine {
     public void SetStopMode(bool on) {
         StopMode = on;
         Save();
-        Log("Info", "", on ? "Stop intruders turned on: untrusted apps touching watched files will be closed, blocked, and quarantined." : "Alert only. Nothing will be killed.");
+        Log("Info", "", on ? "Stop intruders turned on: unknown apps touching watched files will be closed, blocked, and quarantined. Signed apps are paused while DecoyGuard asks you." : "Alert only. Nothing will be killed.");
     }
 
     public void SetKeepOn(bool on) {
@@ -1076,7 +1286,10 @@ public class Engine {
     public void Trust(string p) {
         string np = Logic.NormalizePath(p);
         if (string.IsNullOrEmpty(np)) return;
+        string id = Win.Identity(np);
+        if (id == "") throw new Exception("This program could not be read, so it was not trusted: " + np);
         lock (gate) {
+            trustIds[np] = id;
             if (!trusted.Contains(np, StringComparer.OrdinalIgnoreCase)) trusted.Add(np);
         }
         Save();
@@ -1104,8 +1317,10 @@ public class Engine {
         string np = Logic.NormalizePath(p);
         lock (gate) {
             trusted.RemoveAll(x => Logic.Same(x, np));
+            trustIds.Remove(np);
         }
         Save();
+        lock (busyKeys) allowedKeys.Clear();
         Log("Info", np, "Removed from trusted apps.");
     }
 
@@ -1221,6 +1436,8 @@ public class Engine {
             decoys = new List<string>();
             customDecoys = new List<string>();
             trusted = new List<string>();
+            trustIds.Clear();
+            startupBaseline = false;
             knownPorts = new List<string>();
             knownStartup = new List<string>();
             knownDeep = new List<string>();

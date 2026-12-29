@@ -16,8 +16,8 @@ public class UseRow {
 // Pure rules added in 3.4. Nothing here touches Windows.
 public static partial class Logic {
     // ---- Rapid response ----
-    // The most favourable signature any program could have. If the verdict is still Stop with this one,
-    // the signature cannot change the outcome, so the program can be frozen before anything slow runs.
+    // The most favourable signature any program could have. If the verdict is still Ask or Stop with this one,
+    // the program can be frozen before anything slow runs.
     public static readonly SigInfo BestCaseSig = new SigInfo { Status = SigStatus.Valid, Publisher = "Google Microsoft Brave Mozilla Opera Vivaldi Dropbox" };
 
     // ---- Folders that a program running as the user cannot change ----
@@ -46,11 +46,24 @@ public static partial class Logic {
         return (i.Key + "|" + i.Command).Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
     }
     // Updates change commands. A known entry that now points to a signed program is not news, unless it runs a script or attack command.
-    public static bool IsNewStartup(StartupItem i, ICollection<string> known, Func<string, bool> signed) {
+    // sameProgram: also report a known entry that now starts a different program, even a signed one.
+    public static bool IsNewStartup(StartupItem i, ICollection<string> known, Func<string, bool> signed, bool sameProgram = false) {
         if (known.Contains(DeepKey(i), StringComparer.OrdinalIgnoreCase)) return false;
         string prefix = (i.Key + "|").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
-        bool seenBefore = known.Any(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        var before = known.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList();
+        bool seenBefore = before.Count > 0;
+        if (sameProgram && !before.Any(k => BaseExeName(ProgramFromCommand(k.Substring(prefix.Length))) == BaseExeName(i.TargetPath))) return true;
         return !(seenBefore && !IsSuspiciousCommand(i.Command) && !IsScriptHost(i.TargetPath) && signed(i.TargetPath));
+    }
+    // Remembers exactly what is there now and returns what was not there before. The very first look only records.
+    // An empty list is a valid first look, and something that was removed is news if it comes back.
+    public static List<string> TakeNew(IEnumerable<string> now, List<string> known, ref bool baseline) {
+        var current = now.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var fresh = baseline ? current.Where(k => !known.Contains(k, StringComparer.OrdinalIgnoreCase)).ToList() : new List<string>();
+        known.Clear();
+        known.AddRange(current);
+        baseline = true;
+        return fresh;
     }
     static readonly string[] ScriptHosts = { "powershell", "pwsh", "cmd", "wscript", "cscript", "mshta", "rundll32", "regsvr32" };
     public static bool IsScriptHost(string path) { return ScriptHosts.Contains(BaseExeName(path)); }
