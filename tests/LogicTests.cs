@@ -373,6 +373,11 @@ class LogicTests {
             Win.RestoreQuarantine(qi);
             string restoredHash = Win.Sha256(sample);
             Check("RestoreQuarantine restores exact SHA-256 and cleans vault", File.Exists(sample) && restoredHash == origHash && !File.Exists(qi.VaultFile) && !File.Exists(qi.MetaFile), restoredHash);
+
+            string noteId = Win.Identity(notepad);
+            Check("Win.Identity pins CatalogSigned file by signer", noteId.StartsWith("signer:", StringComparison.Ordinal) && noteId.Length > 7, noteId);
+            string sampleId = Win.Identity(sample);
+            Check("Win.Identity pins unsigned file by SHA-256", sampleId.StartsWith("sha256:", StringComparison.Ordinal) && Logic.IsValidSha256(sampleId.Substring(7)), sampleId);
         } finally {
             try { if (Directory.Exists(qRoot)) Directory.Delete(qRoot, true); } catch { }
         }

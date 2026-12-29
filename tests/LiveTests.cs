@@ -186,6 +186,9 @@ class LiveTests {
         Check("A known Run entry is quiet", alerts("DGLive") == 0);
         en.CheckRunEntries(run(@"C:\dglive\evil.exe"));
         Check("A hijacked Run entry alerts", alerts("It now starts: C:\\dglive\\evil.exe") == 1);
+        en.CheckRunEntries(run(@"C:\dglive\good.exe"));
+        en.CheckRunEntries(run(@"C:\dglive\evil.exe"));
+        Check("A re-hijacked Run entry alerts again", alerts("It now starts: C:\\dglive\\evil.exe") == 2);
         en.SetThreatWatch(en.ThreatWatch); // saves, as the normal loop does after every check
         Check("Trust, exclusions and startup survive a restart", new Engine().GetTrusted().Any(x => Logic.Same(x, backup)) && !new Engine().CheckRunEntries(run(@"C:\dglive\evil.exe")));
 
