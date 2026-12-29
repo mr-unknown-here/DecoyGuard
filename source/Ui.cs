@@ -18,8 +18,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DecoyGuard")]
 [assembly: AssemblyProduct("DecoyGuard")]
 [assembly: AssemblyCopyright("Copyright (c) DecoyGuard")]
-[assembly: AssemblyVersion("3.4.1.0")]
-[assembly: AssemblyFileVersion("3.4.1.0")]
+[assembly: AssemblyVersion("3.4.2.0")]
+[assembly: AssemblyFileVersion("3.4.2.0")]
 
 namespace DecoyGuard {
 static class T {
