@@ -693,13 +693,21 @@ public class Engine {
             bool seen = known.Any(k => k.StartsWith(nameOnly + "|", StringComparison.OrdinalIgnoreCase));
             bool tell = baseline && !old && Logic.IsNewStartup(s, known, p => Win.CheckSignature(p).IsTrustedSig, true);
             lock (gate) {
-                knownStartup.RemoveAll(k => string.Equals(k, nameOnly, StringComparison.OrdinalIgnoreCase));
+                knownStartup.RemoveAll(k => string.Equals(k, nameOnly, StringComparison.OrdinalIgnoreCase)
+                    || k.StartsWith(nameOnly + "|", StringComparison.OrdinalIgnoreCase));
                 knownStartup.Add(key);
             }
             changed = true;
             if (tell) Log("Alert", s.TargetPath != "" ? s.TargetPath : s.Path, seen
                 ? "'" + s.Name + "' in " + s.Where + " was changed. It now starts: " + s.Command
                 : "'" + s.Name + "' was added to " + s.Where + ".");
+        }
+        if (now.Count > 0) {
+            var currentKeys = new HashSet<string>(now.Select(Logic.DeepKey), StringComparer.OrdinalIgnoreCase);
+            lock (gate) {
+                int removed = knownStartup.RemoveAll(k => k.IndexOf('|') >= 0 && !currentKeys.Contains(k));
+                if (removed > 0) changed = true;
+            }
         }
         lock (gate) { if (!startupBaseline) { startupBaseline = true; changed = true; } }
         return changed;
@@ -723,7 +731,10 @@ public class Engine {
     }
 
     bool CheckPulse() {
-        bool ok = Pulse(), was = pulseFailed;
+        bool hasWatcher;
+        lock (gate) { hasWatcher = watcher != null; }
+        bool ok = hasWatcher && Pulse(), was = pulseFailed;
+        if (quit || !GuardOn) return true;
         if (!ok) {
             try { SetWatcher(NewWatcher()); ok = Pulse(); } catch (Exception x) { Log("Error", "", "Could not reconnect to the Windows Security log: " + x.Message); }
             if (quit || !GuardOn) { SetWatcher(null); return true; } // switched off while this was running
@@ -906,6 +917,7 @@ public class Engine {
             if (decoys.Count == 0 && browserFiles.Count == 0) throw new Exception("There was nothing to watch.");
 
             watcher = NewWatcher();
+            pulseFailed = false;
             AuditHealthy = true;
         }
         Log("Info", "", "Watching " + DecoyCount + " decoy file(s) and " + BrowserFileCount + " browser credential file(s).");
@@ -1046,7 +1058,7 @@ public class Engine {
         ThreadPool.QueueUserWorkItem(_ => {
             bool waiting = false;
             try { waiting = Judge(e, key, hold, listed, decide); }
-            catch (Exception x) { Log("Error", e.ProgramPath, "Could not check a program: " + x.Message); if (hold != null) hold.Dispose(); }
+            catch (Exception x) { Log("Error", e.ProgramPath, "Could not check a program: " + x.Message); }
             finally { if (!waiting) lock (busyKeys) busyKeys.Remove(key); }
         });
     }
@@ -1112,7 +1124,14 @@ public class Engine {
             Text = What(e) + ". Paused until you choose what to do." + (changed ? " You trusted this app, but its file has changed since." : "")
         });
         Action<AskRequest> h = Asking;
-        if (h != null) h(r);
+        if (h != null) {
+            try { h(r); }
+            catch (Exception x) {
+                Log("Error", r.Program, "Could not show prompt: " + x.Message);
+                Answer(r, AskAnswer.NoAnswer);
+                return;
+            }
+        }
         if (quit) Answer(r, AskAnswer.NoAnswer);
     }
 
@@ -1130,10 +1149,12 @@ public class Engine {
                 foreach (Win.HeldProcess h in r.Holds) h.Dispose();
                 if (a == AskAnswer.AllowOnce) Log("Info", r.Program, "Allowed until it closes.");
             } else {
-                string done = "";
+                var results = new List<string>();
                 foreach (Win.HeldProcess h in r.Holds) using (h) {
-                    try { done = h.Kill(); } catch (Exception x) { done = "KILL FAILED: " + x.Message; }
+                    try { results.Add(h.Kill()); } catch (Exception x) { results.Add("KILL FAILED: " + x.Message); }
                 }
+                string done = results.Count == 0 ? "it had already closed" : string.Join("; ", results.Distinct().ToArray());
+                if (results.Count > 1) done += " (" + results.Count + " copies)";
                 EmitLog(new LogRow {
                     Time = DateTime.Now, Kind = "Stopped", Program = r.Program, File = r.File, Access = r.Access, User = r.Event.UserName, Pid = r.Event.Pid,
                     CommandLine = r.CommandLine, ParentPath = r.ParentPath, Publisher = r.Publisher == "" ? "Unsigned" : "Valid: " + r.Publisher,
@@ -1239,6 +1260,7 @@ public class Engine {
             List<BrowserWatch> bwSnap;
             lock (gate) {
                 GuardOn = false;
+                pulseFailed = false;
                 decSnap = new List<string>(decoys);
                 bwSnap = new List<BrowserWatch>(browserFiles);
             }
@@ -1440,10 +1462,14 @@ public class Engine {
             startupBaseline = false;
             knownPorts = new List<string>();
             knownStartup = new List<string>();
+            knownExclusions = new List<string>();
+            exclusionBaseline = false;
+            pulseFailed = false;
             knownDeep = new List<string>();
             quiet = new List<string>();
             deepBaseline = false;
         }
+        lock (busyKeys) allowedKeys.Clear();
         Save();
         Log("Info", "", "Removed decoys, firewall blocks, audit rules, and settings.");
     }

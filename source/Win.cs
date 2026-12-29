@@ -1369,6 +1369,15 @@ public static partial class Win {
                 }
             } catch { }
         }
+        string interactiveProfile;
+        string interactiveSid = GetInteractiveUserSid(out interactiveProfile);
+        if (!string.IsNullOrEmpty(interactiveSid)) {
+            try {
+                using (var u = Registry.Users.OpenSubKey(interactiveSid)) {
+                    if (u != null) EnumerateRunKeys(u, @"HKU\" + interactiveSid, "Signed-in user registry", RegistryView.Registry64, false, l);
+                }
+            } catch { }
+        }
         try {
             string uDir = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
             if (Directory.Exists(uDir)) {
@@ -1376,6 +1385,16 @@ public static partial class Win {
                     if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
                     string fn = Path.GetFileName(x);
                     l.Add(StartupFile(x, fn, "User Startup folder", "HKCU"));
+                }
+            }
+            if (!string.IsNullOrEmpty(interactiveProfile)) {
+                string iDir = Path.Combine(interactiveProfile, @"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+                if (!Logic.Same(iDir, uDir) && Directory.Exists(iDir)) {
+                    foreach (string x in Directory.GetFiles(iDir)) {
+                        if (x.EndsWith("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                        string fn = Path.GetFileName(x);
+                        l.Add(StartupFile(x, fn, "Signed-in user Startup folder", @"HKU\" + interactiveSid));
+                    }
                 }
             }
             string cDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup);

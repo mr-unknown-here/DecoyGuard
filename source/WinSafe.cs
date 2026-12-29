@@ -224,7 +224,7 @@ public static partial class Win {
         sigCache.TryRemove(key, out oldSig);
         hashCache.TryRemove(key, out oldHash);
         SigInfo s = CheckSignature(np);
-        if (s.Status == SigStatus.Valid && !string.IsNullOrEmpty(s.Publisher)) return "signer:" + s.Publisher;
+        if (s.IsTrustedSig && !string.IsNullOrEmpty(s.Publisher)) return "signer:" + s.Publisher;
         string sha = Sha256(np);
         return sha == "" ? "" : "sha256:" + sha;
     }
