@@ -39,6 +39,16 @@ class LiveTests {
         return 0;
     }
 
+    // Runs a program that opens the decoy and then keeps writing the time.
+    static Process Start(string exe, string args) { return Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false }); }
+    static bool Moving(string beat) {
+        Func<string> read = () => { try { using (var r = new StreamReader(new FileStream(beat, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))) return r.ReadToEnd(); } catch (IOException) { return ""; } };
+        var seen = new HashSet<string>();
+        for (int i = 0; i < 20; i++) { seen.Add(read()); Thread.Sleep(50); }
+        seen.Remove("");
+        return seen.Count > 1;
+    }
+
     static int Main(string[] a) {
         if (a.Length == 3 && a[0] == "--intruder") return Intruder(a[1], a[2]);
         if (Environment.GetEnvironmentVariable("DG_LIVE_TEST") != "1") { Console.WriteLine("Live tests change system settings, so they only run on build machines."); return 1; }
@@ -114,6 +124,69 @@ class LiveTests {
         Check("Intruder is blocked in the firewall", Win.Blocked().Any(x => Logic.Same(x, bad)));
         Check("Intruder is quarantined", !File.Exists(bad) && en.GetQuarantined().Any(x => Logic.Same(x.OriginalPath, bad)));
         Check("Settings survive a restart", new Engine().GetQuiet().Any(x => Logic.Same(x, bad)));
+
+        // Health check: a dead connection to the Security log is noticed and repaired
+        en.RepairGuard();
+        Check("Health check hears its own file alert", en.AuditHealthy);
+        var field = typeof(Engine).GetField("watcher", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        ((IDisposable)field.GetValue(en)).Dispose();
+        en.PulseWaitMs = 5000;
+        en.RepairGuard();
+        lock (log) Check("Lost file alerts are noticed and reconnected", en.AuditHealthy && log.Any(r => r.Kind == "Fixed" && r.Text.Contains("Reconnected")));
+        en.PulseWaitMs = 15000;
+
+        // Trust belongs to the file that was trusted, not to its path
+        var asked = new List<AskRequest>();
+        en.Asking += r => { lock (asked) asked.Add(r); };
+        Func<int> askCount = () => { lock (asked) return asked.Count; };
+        string backup = Path.Combine(tmp, "backup.exe"), intrude = "--intruder \"" + decoy + "\" \"" + beat + "\"";
+        File.Copy(me, backup);
+        en.Trust(backup);
+        using (Process p = Start(backup, intrude)) {
+            Check("Trusted app may open a decoy", !p.WaitForExit(5000) && askCount() == 0 && Moving(beat));
+            try { p.Kill(); p.WaitForExit(); } catch { }
+        }
+        using (var fs = new FileStream(backup, FileMode.Append)) fs.WriteByte(1);
+        using (Process p = Start(backup, intrude)) {
+            Check("Swapped trusted app is paused", Wait(() => askCount() == 1, 15000) && asked[0].Changed && !p.HasExited && !Moving(beat));
+            if (askCount() == 1) en.Answer(asked[0], AskAnswer.Close);
+            Check("'Close it' closes it", p.WaitForExit(5000));
+            Check("It is not blocked or quarantined", File.Exists(backup) && !Win.Blocked().Any(x => Logic.Same(x, backup)));
+        }
+
+        // A signed app is asked about
+        string node = new[] { @"nodejs\node.exe" }.Select(x => Path.Combine(f.ProgramFiles, x)).FirstOrDefault(File.Exists);
+        SigInfo nodeSig = node == null ? new SigInfo() : Win.CheckSignature(node);
+        Check("A signed app is available for the test", nodeSig.Status == SigStatus.Valid, node + " " + nodeSig.Status + " " + nodeSig.Publisher);
+        if (nodeSig.Status == SigStatus.Valid) {
+            string js = Path.Combine(tmp, "read.js");
+            File.WriteAllText(js, "const f=require('fs');f.readFileSync(process.argv[2]);setInterval(()=>f.writeFileSync(process.argv[3],String(Date.now())),5);setTimeout(()=>process.exit(),40000);");
+            string args = "\"" + js + "\" \"" + decoy + "\" \"" + beat + "\"";
+            asked.Clear();
+            using (Process p = Start(node, args)) {
+                Check("Signed app is paused, not killed", Wait(() => askCount() == 1, 15000) && !p.HasExited && !Moving(beat));
+                if (askCount() == 1) en.Answer(asked[0], AskAnswer.AllowOnce);
+                Check("'Allow this time' lets it continue", !p.WaitForExit(1000) && Moving(beat));
+                try { p.Kill(); p.WaitForExit(); } catch { }
+            }
+            asked.Clear();
+            en.AskTimeoutMs = 2000;
+            using (Process p = Start(node, args)) Check("Without an answer it is closed", p.WaitForExit(20000) && askCount() == 1);
+            Check("A signed app is never blocked", !Win.Blocked().Any(x => Logic.Same(x, node)));
+        }
+
+        // Defender exclusions and Run entries
+        Func<string, int> alerts = text => { lock (log) return log.Count(r => r.Kind == "Alert" && r.Text.Contains(text)); };
+        en.CheckExclusions(new List<ExclusionItem>());
+        en.CheckExclusions(new List<ExclusionItem> { new ExclusionItem { Kind = "Path", Value = @"C:\dglive_ex" } });
+        Check("The very first Defender exclusion alerts", alerts(@"exclusion added: C:\dglive_ex") == 1);
+        Func<string, List<StartupItem>> run = c => new List<StartupItem> { new StartupItem { Kind = "Run", Hive = "HKCU", Where = "User registry", Name = "DGLive", ValueName = "DGLive", Command = c, TargetPath = c } };
+        en.CheckRunEntries(run(@"C:\dglive\good.exe"));
+        en.CheckRunEntries(run(@"C:\dglive\good.exe"));
+        Check("A known Run entry is quiet", alerts("DGLive") == 0);
+        en.CheckRunEntries(run(@"C:\dglive\evil.exe"));
+        Check("A hijacked Run entry alerts", alerts("It now starts: C:\\dglive\\evil.exe") == 1);
+        Check("Trust, exclusions and startup survive a restart", new Engine().GetTrusted().Any(x => Logic.Same(x, backup)) && !new Engine().CheckRunEntries(run(@"C:\dglive\evil.exe")));
 
         // Startup: hidden task and service, off and on again
         string idle = Path.Combine(tmp, "idle.exe");

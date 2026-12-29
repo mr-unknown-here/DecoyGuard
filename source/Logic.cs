@@ -11,7 +11,8 @@ using System.Text.RegularExpressions;
 using System.Xml;
 
 namespace DecoyGuard {
-public enum Verdict { Ignore, Alert, Stop }
+// Ask: pause the program and let the user choose.
+public enum Verdict { Ignore, Alert, Ask, Stop }
 
 public enum SigStatus { Unsigned, Valid, CatalogSigned, Revoked, Invalid }
 
@@ -467,6 +468,8 @@ public static partial class Logic {
 
         if (!stopMode || e.Pid <= 4 || p == "" || IsCritical(p, f)) return Verdict.Alert;
         if (isDecoy && IsAnyVerifiedBrowser(p, sig, f)) return Verdict.Alert;
+        // A signed app is often a search, a backup or a password import, so ask. Tools that come with Windows are stopped: attackers use them.
+        if (sig != null && sig.Status == SigStatus.Valid && !Under(p, f.Windows)) return Verdict.Ask;
         return Verdict.Stop;
     }
 

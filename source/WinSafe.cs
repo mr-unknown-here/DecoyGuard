@@ -208,6 +208,27 @@ public static partial class Win {
         return key != null && sigCache.ContainsKey(key);
     }
 
+    // Tells two programs apart that were given the same number one after the other.
+    public static long StartTicks(int pid) {
+        IntPtr h = pid <= 4 ? IntPtr.Zero : OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return 0;
+        try { long c, e, k, u; return GetProcessTimes(h, out c, out e, out k, out u) ? c : 0; } finally { CloseHandle(h); }
+    }
+    // What a trusted program must still be next time: the same signer, or exactly the same file when it is not signed.
+    // Reads the file again instead of using the caches, because file dates can be faked.
+    public static string Identity(string path) {
+        string np = Logic.NormalizePath(path), key = FileCacheKey(np);
+        if (key == null) return "";
+        SigInfo oldSig;
+        string oldHash;
+        sigCache.TryRemove(key, out oldSig);
+        hashCache.TryRemove(key, out oldHash);
+        SigInfo s = CheckSignature(np);
+        if (s.Status == SigStatus.Valid && !string.IsNullOrEmpty(s.Publisher)) return "signer:" + s.Publisher;
+        string sha = Sha256(np);
+        return sha == "" ? "" : "sha256:" + sha;
+    }
+
     // ---- Start a program with the signed-in user's normal rights ----
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct StartupInfo {
